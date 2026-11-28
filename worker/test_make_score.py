@@ -57,16 +57,20 @@ class TimemapTest(unittest.TestCase):
 
 
 class WriteMidiTest(unittest.TestCase):
-    def messages(self, notes: list[dict]) -> list[mido.Message]:
+    def messages(self, notes: list[dict], transpose: int = 0) -> list[mido.Message]:
         with tempfile.TemporaryDirectory() as tmp:
             midi = Path(tmp) / "performance.mid"
-            write_midi({"notes": notes, "pedals": []}, midi)
+            write_midi({"notes": notes, "pedals": []}, midi, transpose)
             return [m for m in mido.MidiFile(midi).tracks[0] if m.type in ("note_on", "note_off")]
 
     def test_a_note_too_short_for_a_tick_still_ends_after_it_starts(self):
         on, off = self.messages([{"t": 1, "d": 0.0001, "p": 60, "v": 0.8}])
         self.assertEqual((on.type, on.time), ("note_on", 960))
         self.assertEqual((off.type, off.time), ("note_off", 1))
+
+    def test_shifts_every_note_by_the_transpose(self):
+        on, off = self.messages([{"t": 1, "d": 0.5, "p": 60, "v": 0.8}], transpose=-5)
+        self.assertEqual((on.note, off.note), (55, 55))
 
     def test_a_note_keeps_its_length(self):
         on, off = self.messages([{"t": 1, "d": 0.5, "p": 60, "v": 0.8}])

@@ -2,7 +2,9 @@
 //
 // - `createApp({ dataDir, mainApi, makeScore })` is exported from `../src/app.ts`. `mainApi` is the
 //   main backend's base URL without a trailing slash (e.g. `http://127.0.0.1:3001`).
-// - `makeScore(songId, dir, signal): Promise<void>`. `dir` is `<dataDir>/sheets/<songId>` and already
+// - `makeScore(songId, dir, signal, transpose): Promise<void>`. `transpose` is the song's saved transpose
+//   in the main API (0 when it has none).
+//   `dir` is `<dataDir>/sheets/<songId>` and already
 //   exists when makeScore is called. makeScore writes `score.musicxml` and `timemap.json` into it;
 //   resolving means the score is ready, rejecting means `failed` with the Error's message as `error`.
 //   Its resolved value is ignored.
@@ -32,6 +34,7 @@ export type SheetStatus = 'missing' | 'queued' | 'processing' | 'ready' | 'faile
 export interface Sheet {
   status: SheetStatus;
   title?: string;
+  transpose?: number;
   error?: string;
 }
 
@@ -188,6 +191,8 @@ export function useSheetServers() {
   let mainUrl = '';
   /** Song id → title, for every song the fake main API has. */
   const songs = new Map<string, string>();
+  /** Song id → the transpose saved in the player, for the songs that have one. */
+  const transposes = new Map<string, number>();
   const running = new Map<string, Server>();
   const latches: Latch[] = [];
 
@@ -209,6 +214,7 @@ export function useSheetServers() {
         createdAt: '2026-01-01T00:00:00.000Z',
         duration: MAIN_NOTES.duration,
         detectedKey: { tonic: 0, mode: 'major' },
+        transpose: transposes.get(match[1]),
       });
     }
   });
@@ -272,6 +278,12 @@ export function useSheetServers() {
       const id = randomUUID();
       songs.set(id, title);
       return id;
+    },
+
+    /** Saves a transpose for a song in the fake main API, as the player does; 0 clears it. */
+    setTranspose(id: string, semitones: number): void {
+      if (semitones === 0) transposes.delete(id);
+      else transposes.set(id, semitones);
     },
 
     /** A makeScore that keeps every job unfinished until `release()` (or the end of the test). */

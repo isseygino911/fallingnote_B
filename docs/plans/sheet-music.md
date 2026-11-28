@@ -7,11 +7,12 @@ changed. The existing `frontend/` gets one button.
 ## What it does (v1)
 
 In the falling-note player, a "Sheet music" button opens the sheet app for
-that song in a new tab. On first open the sheet backend makes the score (about
+that song in the same tab. On first open the sheet backend makes the score (about
 half a minute), shows progress, and caches the result. The page then shows a
 two-staff piano score in page layout, plays the original recording, highlights
 the notes sounding now, scrolls to keep them in view, and supports speed,
-seek, click-a-note-to-seek, "Remake score" and MusicXML download.
+seek, click-a-note-to-seek, "Remake score", PDF download and a back button to
+the player.
 
 Not in v1: transpose, note editing, Easy/Medium versions, hand colours, loop,
 showing DuET's "unsure" list, a song list, pedal marks.
@@ -117,7 +118,8 @@ src/timemap.ts            pure functions, unit-tested
   notes black) and scroll that system into view when it changes.
 - Click a note: its `qstamp` → seconds through the anchors → `clock.seek`.
 - Controls: play/pause, speed (same steps as the main player), seek bar,
-  Remake score (DELETE then POST, with a confirm), Download MusicXML.
+  Remake score (DELETE then POST, with a confirm), Download PDF, back to the
+  player (`VITE_PLAYER_URL`, default this host on port 5173).
 
 `src/timemap.ts` contract (anchors are `[quarter, seconds][]`, strictly
 increasing):
@@ -130,7 +132,7 @@ increasing):
 ## Button in the main frontend
 
 `frontend/src/player/Player.tsx`: a "Sheet music" button next to MIDI export
-that opens `<sheet url>#/song/<id>` in a new tab, where the sheet URL is
+that opens `<sheet url>#/song/<id>` in the same tab, where the sheet URL is
 `import.meta.env.VITE_SHEET_URL ?? `${location.protocol}//${location.hostname}:3011/``.
 
 ## Rulings after the tests were written
@@ -150,6 +152,16 @@ is binding. In addition:
 - Timemap anchors keep the longest strictly-increasing run; fewer than 2
   anchors fails the job.
 - `title` is only promised on `ready`.
+- The score is written in the key selected in the player: every note is shifted
+  by the song's saved `transpose` before DuET runs, so DuET picks the matching
+  key signature. The status object carries `transpose` (absent means 0), and
+  `POST` remakes a ready score whose `transpose` differs from the main API's.
+  The recording still plays at its original pitch.
+- The download is a PDF made in the browser with jsPDF (approved): the score is
+  laid out again on A4 and each page goes in as a 300 dpi picture, because a
+  PDF library's own fonts cannot write every title or the note in a tempo mark.
+- `./start.sh` in the folder above the four repos builds the sheet page and
+  starts both backends and the player.
 
 ## Ownership
 
@@ -179,4 +191,4 @@ Later: keep the evaluation as a script in this repo, tune readability settings
   title and `<key>`, and the timemap increases.
 - Browser: press Sheet music in the player; progress, then the score; the
   highlight follows the audio at 1× and 0.5× and after a seek; clicking a note
-  jumps there; MusicXML downloads; Remake works.
+  jumps there; the PDF downloads; Remake works.

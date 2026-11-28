@@ -53,8 +53,8 @@ from the same origin.
 
 | Route | Behaviour |
 |---|---|
-| `POST /api/sheets/:songId` | Starts making the score unless one is queued, processing or ready; a failed score is retried. Returns the status object: 202 when a job was started, 200 otherwise. 404 if the main API has no such song, 502 if the main API cannot be reached or fails. |
-| `GET /api/sheets/:songId` | The status object `{ status, title?, error? }`, where `status` is `missing`, `queued`, `processing`, `ready` or `failed`. An unknown id is `missing`, not a 404. A job cut off by a restart is `failed` with error `interrupted`. |
+| `POST /api/sheets/:songId` | Starts making the score unless one is queued, processing or ready; a failed score is retried, and a ready score is remade when the transpose saved in the player has changed. The score is written in that transposed key. Returns the status object: 202 when a job was started, 200 otherwise. 404 if the main API has no such song, 502 if the main API cannot be reached or fails. |
+| `GET /api/sheets/:songId` | The status object `{ status, title?, transpose?, error? }`, where `status` is `missing`, `queued`, `processing`, `ready` or `failed`. An unknown id is `missing`, not a 404. A job cut off by a restart is `failed` with error `interrupted`. |
 | `GET /api/sheets/:songId/score` | The MusicXML (`application/vnd.recordare.musicxml+xml`). 404 unless ready. |
 | `GET /api/sheets/:songId/timemap` | JSON `[[quarter, seconds], …]`, strictly increasing in both columns. 404 unless ready. |
 | `GET /api/sheets/:songId/audio` | The main API's audio for the song, passed through with `Range` support. |

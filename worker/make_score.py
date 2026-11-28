@@ -1,6 +1,6 @@
 """Make a two-staff piano score and its time map from NotesFile JSON with DuET.
 
-Usage: make_score.py <notes.json> <out_dir> --title T
+Usage: make_score.py <notes.json> <out_dir> --title T [--transpose SEMITONES]
 Writes <out_dir>/score.musicxml and <out_dir>/timemap.json.
 """
 import argparse
@@ -27,16 +27,16 @@ def ticks(seconds: float) -> int:
     return round(seconds * TICKS_PER_BEAT * 1_000_000 / TEMPO)
 
 
-def write_midi(notes_file: dict, midi: Path) -> None:
-    """Writes the performance as DuET wants it: one track, with the sustain pedal."""
+def write_midi(notes_file: dict, midi: Path, transpose: int = 0) -> None:
+    """Writes the performance as DuET wants it: one track, with the sustain pedal, every note shifted by `transpose` semitones."""
     events = []  # (tick, order, message); order puts note-offs before note-ons at the same tick
     for n in notes_file["notes"]:
         velocity = max(1, min(127, round(n["v"] * 127)))
         on = ticks(n["t"])
         # a note too short for a tick would otherwise end before it starts
         off = max(ticks(n["t"] + n["d"]), on + 1)
-        events.append((on, 1, mido.Message("note_on", note=n["p"], velocity=velocity)))
-        events.append((off, 0, mido.Message("note_off", note=n["p"], velocity=0)))
+        events.append((on, 1, mido.Message("note_on", note=n["p"] + transpose, velocity=velocity)))
+        events.append((off, 0, mido.Message("note_off", note=n["p"] + transpose, velocity=0)))
     for p in notes_file["pedals"]:
         events.append((ticks(p["t"]), 1, mido.Message("control_change", control=SUSTAIN_CC, value=127)))
         events.append((ticks(p["t"] + p["d"]), 0, mido.Message("control_change", control=SUSTAIN_CC, value=0)))
@@ -116,6 +116,7 @@ def main() -> None:
     parser.add_argument("notes", type=Path)
     parser.add_argument("out_dir", type=Path)
     parser.add_argument("--title", required=True)
+    parser.add_argument("--transpose", type=int, default=0)
     args = parser.parse_args()
 
     # exit through the handlers below when the server cancels the job, so DuET is killed and the temp directory removed
@@ -124,7 +125,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         midi = Path(tmp) / "performance.mid"
         duet_out = Path(tmp) / "duet"
-        write_midi(json.loads(args.notes.read_text()), midi)
+        write_midi(json.loads(args.notes.read_text()), midi, args.transpose)
         run_duet(midi, duet_out)
         finish_score(duet_out / "score.musicxml", args.out_dir / "score.musicxml", args.title)
         score = np.load(duet_out / "score.npz")

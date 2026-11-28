@@ -35,15 +35,42 @@ const servers = useSheetServers();
 
 /** A makeScore that records the arguments of each call. */
 function recordingMakeScore() {
-  const calls: { songId: string; dir: string; signal: AbortSignal }[] = [];
-  const makeScore: MakeScore = async (songId, dir, signal) => {
-    calls.push({ songId, dir, signal });
+  const calls: { songId: string; dir: string; signal: AbortSignal; transpose: number }[] = [];
+  const makeScore: MakeScore = async (songId, dir, signal, transpose) => {
+    calls.push({ songId, dir, signal, transpose });
     await writeScore(dir);
   };
   return { calls, makeScore };
 }
 
 const mediaType = (res: Response) => res.headers.get('content-type')?.split(';')[0].trim();
+
+// The player's transpose
+
+test('POST makes the score in the transpose saved in the player and reports it', async () => {
+  const { calls, makeScore } = recordingMakeScore();
+  const { url } = await servers.start(await servers.dataDir(), makeScore);
+  const plain = servers.addSong();
+  const shifted = servers.addSong();
+  servers.setTranspose(shifted, -5);
+  assert.equal((await addReadySheet(url, plain)).transpose, undefined);
+  assert.equal((await addReadySheet(url, shifted)).transpose, -5);
+  assert.deepEqual(calls.map((call) => call.transpose), [0, -5]);
+});
+
+test('POST remakes a ready score once the transpose saved in the player changes', async () => {
+  const { calls, makeScore } = recordingMakeScore();
+  const { url } = await servers.start(await servers.dataDir(), makeScore);
+  const id = servers.addSong();
+  await addReadySheet(url, id);
+  assert.equal((await postSheet(url, id)).status, 200);
+  servers.setTranspose(id, 3);
+  assert.equal((await addReadySheet(url, id)).transpose, 3);
+  assert.equal((await postSheet(url, id)).status, 200);
+  servers.setTranspose(id, 0);
+  assert.equal((await addReadySheet(url, id)).transpose, undefined);
+  assert.deepEqual(calls.map((call) => call.transpose), [0, 3, 0]);
+});
 
 // GET /api/sheets/:songId
 

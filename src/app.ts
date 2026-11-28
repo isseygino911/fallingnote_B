@@ -11,15 +11,22 @@ export type MakeScore = (
   dir: string,
   /** aborted when the sheet is deleted while its job is in flight */
   signal: AbortSignal,
+  /** semitones to shift every note by */
+  transpose: number,
 ) => Promise<void>;
 
 interface Sheet {
   status: 'queued' | 'processing' | 'ready' | 'failed';
   /** the main API's title for the song */
   title: string;
+  /** the main player's transpose the score is written in, in semitones; absent means 0 */
+  transpose?: number;
   /** set when status is 'failed' */
   error?: string;
 }
+
+/** What a sheet takes from the main API's song. */
+type Song = Pick<Sheet, 'title' | 'transpose'>;
 
 const MUSICXML_TYPE = 'application/vnd.recordare.musicxml+xml';
 /** ms the main API gets to answer with a song's meta or notes */
@@ -91,27 +98,27 @@ export function createApp(opts: {
     }
   }
 
-  function failSheet(id: string, title: string, error: string): void {
-    writeMeta(id, { status: 'failed', title, error });
+  function failSheet(id: string, { title, transpose }: Song, error: string): void {
+    writeMeta(id, { status: 'failed', title, transpose, error });
     dropLeftovers(id);
   }
 
   for (const id of fs.readdirSync(sheetsDir)) {
     const meta = readMeta(id);
-    if (meta && meta.status !== 'ready' && meta.status !== 'failed') failSheet(id, meta.title, 'interrupted');
+    if (meta && meta.status !== 'ready' && meta.status !== 'failed') failSheet(id, meta, 'interrupted');
   }
 
   /** One controller per sheet whose job is queued or running; DELETE aborts it and takes it out. */
   const inFlight = new Map<string, AbortController>();
 
-  async function runJob(id: string, title: string, signal: AbortSignal): Promise<void> {
+  async function runJob(id: string, song: Song, signal: AbortSignal): Promise<void> {
     try {
       if (signal.aborted) return;
-      writeMeta(id, { status: 'processing', title });
-      await opts.makeScore(id, sheetDir(id), signal);
-      if (!signal.aborted) writeMeta(id, { status: 'ready', title });
+      writeMeta(id, { ...song, status: 'processing' });
+      await opts.makeScore(id, sheetDir(id), signal, song.transpose ?? 0);
+      if (!signal.aborted) writeMeta(id, { ...song, status: 'ready' });
     } catch (err) {
-      if (!signal.aborted) failSheet(id, title, err instanceof Error ? err.message : String(err));
+      if (!signal.aborted) failSheet(id, song, err instanceof Error ? err.message : String(err));
     } finally {
       // a cancelled job may have written into its directory again, which by now may belong to a newer job
       if (signal.aborted) dropLeftovers(id);
@@ -149,25 +156,28 @@ export function createApp(opts: {
       else res.status(502).json({ error: `the main API answered ${song.status}` });
       return;
     }
-    const body = (await song.json().catch(() => null)) as { title?: unknown } | null;
+    const body = (await song.json().catch(() => null)) as { title?: unknown; transpose?: unknown } | null;
     const title = body?.title;
     if (typeof title !== 'string') {
       res.status(502).json({ error: 'the main API sent no song title' });
       return;
     }
+    const wanted: Song = { title, transpose: Number.isInteger(body?.transpose) ? (body?.transpose as number) : undefined };
 
     const existing = readMeta(id);
-    if (existing && existing.status !== 'failed') {
+    // a ready score in another key than the player's is remade
+    const stale = existing?.status === 'ready' && (existing.transpose ?? 0) !== (wanted.transpose ?? 0);
+    if (existing && existing.status !== 'failed' && !stale) {
       res.json(existing);
       return;
     }
-    const meta: Sheet = { status: 'queued', title };
+    const meta: Sheet = { ...wanted, status: 'queued' };
     fs.mkdirSync(sheetDir(id), { recursive: true });
     writeMeta(id, meta);
     const controller = new AbortController();
     inFlight.set(id, controller);
     queue = queue
-      .then(() => runJob(id, title, controller.signal))
+      .then(() => runJob(id, wanted, controller.signal))
       .catch((err) => console.error(`job for sheet ${id} failed outside the pipeline:`, err));
     res.status(202).json(meta);
   });

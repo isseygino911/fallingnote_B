@@ -41,14 +41,14 @@ export function createMakeScore(mainApi: string): MakeScore {
     return res;
   }
 
-  return async (songId, dir, signal) => {
+  return async (songId, dir, signal, transpose) => {
     const notesPath = path.join(dir, 'notes.json');
     try {
       const song = (await (await fetchMain(`/api/songs/${songId}`, signal)).json()) as { title: string };
       const notes = await fetchMain(`/api/songs/${songId}/notes`, signal);
       await fs.writeFile(notesPath, await notes.text());
       // the `=` form keeps a title that starts with a dash from being read as an option
-      await runWorker([notesPath, dir, `--title=${song.title}`], signal);
+      await runWorker([notesPath, dir, `--title=${song.title}`, `--transpose=${transpose}`], signal);
     } finally {
       await fs.rm(notesPath, { force: true });
     }
