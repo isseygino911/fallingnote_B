@@ -1,0 +1,15 @@
+[project]
+name = "falling-note-worker"
+version = "0.1.0"
+description = "Piano transcription worker (Transkun) and yt-dlp for the falling-note app"
+requires-python = "==3.12.*"
+dependencies = [
+    "transkun",
+    "pretty_midi",
+    # transkun imports pkg_resources, which setuptools 81 removed
+    "setuptools<81",
+    "yt-dlp[default]",
+]
+
+[tool.uv]
+package = false
