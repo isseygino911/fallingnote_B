@@ -1,0 +1,14 @@
+[project]
+name = "falling-note-sheet-worker"
+version = "0.1.0"
+description = "Score worker (DuET) for the falling-note sheet music app"
+requires-python = "==3.12.*"
+dependencies = [
+    # not on PyPI; its weights are CC BY-NC 4.0 (non-commercial)
+    "duet-score @ git+https://github.com/wei-zeng98/DuET@ba5a21466fba4c70c60e851cff65ae47c96de963",
+    "mido",
+    "numpy",
+]
+
+[tool.uv]
+package = false
