@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -14,6 +15,10 @@ export type MakeScore = (
   /** semitones to shift every note by */
   transpose: number,
 ) => Promise<void>;
+
+/** Resolves to MusicXML text. */
+export type Convert = (kind: ConvertKind, input: string, signal: AbortSignal) => Promise<string>;
+export type ConvertKind = 'midi' | 'scan' | 'mxl';
 
 interface Sheet {
   status: 'queued' | 'processing' | 'ready' | 'failed';
@@ -32,6 +37,16 @@ const MUSICXML_TYPE = 'application/vnd.recordare.musicxml+xml';
 /** ms the main API gets to answer with a song's meta or notes */
 export const MAIN_API_TIMEOUT = 10_000;
 const AUDIO_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges'];
+const UPLOAD_LIMIT = '50mb';
+const CONVERT_KINDS: Record<string, ConvertKind> = {
+  '.mid': 'midi',
+  '.midi': 'midi',
+  '.pdf': 'scan',
+  '.png': 'scan',
+  '.jpg': 'scan',
+  '.jpeg': 'scan',
+  '.mxl': 'mxl',
+};
 const ID_PATTERN = /^[0-9a-f-]{36}$/;
 const PRIVATE_IPV4 = /^(?:127\.0\.0\.1|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)$/;
 
@@ -63,9 +78,15 @@ export function createApp(opts: {
   mainApi: string;
   webDist?: string;
   makeScore: MakeScore;
+  convert: Convert;
 }): express.Express {
   const sheetsDir = path.join(opts.dataDir, 'sheets');
   fs.mkdirSync(sheetsDir, { recursive: true });
+
+  const uploadsDir = path.join(opts.dataDir, 'uploads');
+  // uploads belong to requests, which a restart has ended
+  fs.rmSync(uploadsDir, { recursive: true, force: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
 
   const sheetDir = (id: string) => path.join(sheetsDir, id);
   const metaPath = (id: string) => path.join(sheetDir(id), 'meta.json');
@@ -180,6 +201,41 @@ export function createApp(opts: {
       .then(() => runJob(id, wanted, controller.signal))
       .catch((err) => console.error(`job for sheet ${id} failed outside the pipeline:`, err));
     res.status(202).json(meta);
+  });
+
+  /** The kind of file a `name` query names, by its extension; anything else is a 400. */
+  const convertKind: express.RequestHandler = (req, res, next) => {
+    const { name } = req.query;
+    const kind = typeof name === 'string' ? CONVERT_KINDS[path.extname(name).toLowerCase()] : undefined;
+    if (!kind) {
+      res.status(400).json({ error: 'unsupported file type' });
+      return;
+    }
+    res.locals.kind = kind;
+    next();
+  };
+
+  app.post('/api/convert', convertKind, express.raw({ type: () => true, limit: UPLOAD_LIMIT }), async (req, res) => {
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      res.status(400).json({ error: 'empty file' });
+      return;
+    }
+    const gone = new AbortController();
+    res.on('close', () => gone.abort());
+    const upload = path.join(uploadsDir, randomUUID() + path.extname(String(req.query.name)).toLowerCase());
+    try {
+      await fs.promises.writeFile(upload, req.body);
+      // a job whose client has left while it waited in the queue is skipped
+      const job = queue.then(() => (gone.signal.aborted ? undefined : opts.convert(res.locals.kind, upload, gone.signal)));
+      queue = job.then(() => undefined, () => undefined);
+      const musicXml = await job;
+      if (musicXml !== undefined) res.type(MUSICXML_TYPE).send(musicXml);
+    } catch (err) {
+      const { message, status } = err as Error & { status?: number };
+      res.status(status === 422 ? 422 : 500).json({ error: message });
+    } finally {
+      fs.rmSync(upload, { force: true });
+    }
   });
 
   app.get('/api/sheets/:songId', (req, res) => {

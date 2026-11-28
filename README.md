@@ -4,13 +4,14 @@ Makes a two-staff piano score for a song in the falling-note app and serves it
 to the sheet frontend. It reads the song's notes from the main backend's API,
 turns them into MusicXML locally with [DuET](https://github.com/wei-zeng98/DuET),
 and caches the score together with a time map that ties score positions to the
-recording.
+recording. It also turns an uploaded sheet (a scan, a PDF, a compressed
+MusicXML file or a MIDI file) into MusicXML, for the transpose page.
 
 ## Layout
 
-- `src/` — Express API, one-at-a-time job queue, pipeline (main API → worker)
+- `src/` — Express API, one-at-a-time job queue, pipeline (main API → worker), `convert.ts` (uploads → MusicXML)
 - `test/` — `node:test` suites (fake main API and fake pipeline, no Python)
-- `worker/` — Python 3.12 (uv): `make_score.py` runs DuET; `test_make_score.py` tests it without DuET
+- `worker/` — Python 3.12 (uv): `make_score.py` runs DuET and unzips `.mxl` files; `test_*.py` test it without DuET
 - `data/sheets/<songId>/` — `meta.json`, `score.musicxml`, `timemap.json` (not committed)
 - `docs/plans/` — design plan
 
@@ -18,6 +19,8 @@ recording.
 
 - Node 22.18 or newer (runs the TypeScript directly, no build step)
 - [uv](https://docs.astral.sh/uv/) — manages the Python worker environment
+- [Audiveris](https://github.com/Audiveris/audiveris/releases) 5.11.0, to read scans and PDFs — install the `.dmg` (macOS) or `.deb` (Ubuntu) from the GitHub release; it bundles its own Java
+- [poppler](https://poppler.freedesktop.org/) (`pdfimages`, `pdfinfo`), to find a scanned PDF's resolution so Audiveris reads it at its own size — `brew install poppler` (macOS) or `apt install poppler-utils` (Ubuntu)
 - git — uv installs DuET from GitHub, as it is not on PyPI
 - the main backend (`../backend`) running; songs, notes and audio come from it
 
@@ -42,6 +45,7 @@ Environment:
 |---|---|---|
 | `PORT` | `3011` | port to listen on |
 | `MAIN_API` | `http://localhost:3001` | the main backend's address |
+| `AUDIVERIS` | `/Applications/Audiveris.app/Contents/MacOS/Audiveris` | the Audiveris executable (on Ubuntu, `/opt/audiveris/bin/Audiveris`) |
 | `WEB_DIST` | not set | a built sheet frontend to serve from the same address, e.g. `../sheet-frontend/dist` |
 
 ## API
@@ -58,6 +62,7 @@ from the same origin.
 | `GET /api/sheets/:songId/score` | The MusicXML (`application/vnd.recordare.musicxml+xml`). 404 unless ready. |
 | `GET /api/sheets/:songId/timemap` | JSON `[[quarter, seconds], …]`, strictly increasing in both columns. 404 unless ready. |
 | `GET /api/sheets/:songId/audio` | The main API's audio for the song, passed through with `Range` support. |
+| `POST /api/convert?name=<file name>` | The raw file as the body (up to 50 MB); `name` picks the kind by extension: `.pdf`, `.png`, `.jpg`, `.jpeg` are read by Audiveris (about 10 s a page), `.mxl` is unzipped, `.mid`, `.midi` become a two-staff piano score with DuET. Returns the MusicXML. Nothing is stored. 400 for another extension or an empty body, 413 over the limit, 422 when no music was recognised. Runs on the same one-at-a-time queue as the scores; the client leaving cancels it. |
 | `DELETE /api/sheets/:songId` | Cancels the song's job if one is queued or running and removes the cached score. 204. |
 
 ## Licence note

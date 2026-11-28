@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './app.ts';
+import { createConvert } from './convert.ts';
 import { createMakeScore } from './pipeline.ts';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -13,6 +14,7 @@ const app = createApp({
   // optional: a built frontend to serve from the same address, e.g. ../sheet-frontend/dist
   webDist: process.env.WEB_DIST && path.resolve(process.env.WEB_DIST),
   makeScore: createMakeScore(mainApi),
+  convert: createConvert(),
 });
 
 app.listen(port, '0.0.0.0', () => {

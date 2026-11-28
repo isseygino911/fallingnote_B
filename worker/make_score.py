@@ -1,7 +1,12 @@
-"""Make a two-staff piano score and its time map from NotesFile JSON with DuET.
+"""Make MusicXML scores for the sheet server.
 
-Usage: make_score.py <notes.json> <out_dir> --title T [--transpose SEMITONES]
-Writes <out_dir>/score.musicxml and <out_dir>/timemap.json.
+Usage:
+  make_score.py score <notes.json> <out_dir> --title T [--transpose SEMITONES]
+      a two-staff piano score with DuET; writes <out_dir>/score.musicxml and <out_dir>/timemap.json
+  make_score.py midi <in.mid> <out.musicxml>
+      the same engine on a MIDI file, with an empty title and no time map
+  make_score.py mxl <in.mxl> <out.musicxml>
+      the score inside a compressed MusicXML file
 """
 import argparse
 import json
@@ -10,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+import zipfile
 from bisect import bisect_left
 from collections import defaultdict
 from pathlib import Path
@@ -18,9 +24,16 @@ import mido
 import numpy as np
 from duet.midi import read_performance_midi
 
+BAD_INPUT_EXIT = 2  # the user's file is unreadable, as opposed to a failure of ours (1)
+MAX_CONTAINER_BYTES = 1_000_000
+MAX_SCORE_BYTES = 100_000_000
 TICKS_PER_BEAT = 480
 TEMPO = 500_000  # microseconds per beat, so one second is 960 ticks
 SUSTAIN_CC = 64
+
+
+class BadInput(Exception):
+    """The uploaded file cannot be read."""
 
 
 def ticks(seconds: float) -> int:
@@ -61,6 +74,7 @@ def run_duet(midi: Path, out: Path) -> None:
 
 
 def finish_score(source: Path, out: Path, title: str) -> None:
+    """Cleans DuET's score into `out` and gives it `title`."""
     tree = ET.parse(source)
     root = tree.getroot()
     if root.find("part/measure/attributes/key") is None:
@@ -73,6 +87,27 @@ def finish_score(source: Path, out: Path, title: str) -> None:
             if direction.find("direction-type/pedal") is not None:
                 measure.remove(direction)
     tree.write(out, encoding="UTF-8", xml_declaration=True)
+
+
+def read_member(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
+    """A member's bytes; more than `limit` of them is a zip bomb, not a score."""
+    with archive.open(name) as member:
+        data = member.read(limit + 1)
+    if len(data) > limit:
+        raise BadInput(f"{name} is over {limit} bytes")
+    return data
+
+
+def read_mxl(mxl: Path) -> bytes:
+    """The root MusicXML file of a compressed one, which META-INF/container.xml names."""
+    try:
+        with zipfile.ZipFile(mxl) as archive:
+            container = read_member(archive, "META-INF/container.xml", MAX_CONTAINER_BYTES)
+            rootfile = ET.fromstring(container).find(".//rootfile")
+            return read_member(archive, rootfile.get("full-path"), MAX_SCORE_BYTES)
+    except (zipfile.BadZipFile, KeyError, ET.ParseError, AttributeError) as err:
+        # AttributeError: no <rootfile>, or one without a path
+        raise BadInput(f"not a readable .mxl: {err!r}") from err
 
 
 def longest_increasing(anchors: list[list[float]]) -> list[list[float]]:
@@ -111,17 +146,7 @@ def timemap(quarters, onsets, is_grace) -> list[list[float]]:
     return anchors
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("notes", type=Path)
-    parser.add_argument("out_dir", type=Path)
-    parser.add_argument("--title", required=True)
-    parser.add_argument("--transpose", type=int, default=0)
-    args = parser.parse_args()
-
-    # exit through the handlers below when the server cancels the job, so DuET is killed and the temp directory removed
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-
+def make_score(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         midi = Path(tmp) / "performance.mid"
         duet_out = Path(tmp) / "duet"
@@ -132,6 +157,50 @@ def main() -> None:
         # DuET's score notes are index-aligned with the performance notes it read; column 1 is the onset in quarters
         anchors = timemap(score["notes"][:, 1], read_performance_midi(midi)["ref_onset"], score["is_grace"])
     (args.out_dir / "timemap.json").write_text(json.dumps(anchors))
+
+
+def midi_score(args: argparse.Namespace) -> None:
+    try:
+        mido.MidiFile(args.midi)
+    except (OSError, EOFError, ValueError, KeyError) as err:
+        raise BadInput(f"not a readable MIDI file: {err!r}") from err
+    with tempfile.TemporaryDirectory() as tmp:
+        duet_out = Path(tmp) / "duet"
+        run_duet(args.midi, duet_out)
+        # no title: the page asks the user for one, and the input file's name is no use
+        finish_score(duet_out / "score.musicxml", args.out, "")
+
+
+def mxl_score(args: argparse.Namespace) -> None:
+    args.out.write_bytes(read_mxl(args.mxl))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(required=True)
+    score = commands.add_parser("score")
+    score.add_argument("notes", type=Path)
+    score.add_argument("out_dir", type=Path)
+    score.add_argument("--title", required=True)
+    score.add_argument("--transpose", type=int, default=0)
+    score.set_defaults(run=make_score)
+    midi = commands.add_parser("midi")
+    midi.add_argument("midi", type=Path)
+    midi.add_argument("out", type=Path)
+    midi.set_defaults(run=midi_score)
+    mxl = commands.add_parser("mxl")
+    mxl.add_argument("mxl", type=Path)
+    mxl.add_argument("out", type=Path)
+    mxl.set_defaults(run=mxl_score)
+    args = parser.parse_args()
+
+    # exit through the handlers below when the server cancels the job, so DuET is killed and the temp directory removed
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        args.run(args)
+    except BadInput as err:
+        print(err, file=sys.stderr)
+        sys.exit(BAD_INPUT_EXIT)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 // Contract details these tests pin down where docs/plans/sheet-music.md leaves them open:
 //
-// - `createApp({ dataDir, mainApi, makeScore })` is exported from `../src/app.ts`. `mainApi` is the
+// - `createApp({ dataDir, mainApi, makeScore, convert })` is exported from `../src/app.ts` (`convert` is
+//   specified in docs/plans/transpose-sheet.md; convert.test.ts pins its details). `mainApi` is the
 //   main backend's base URL without a trailing slash (e.g. `http://127.0.0.1:3001`).
 // - `makeScore(songId, dir, signal, transpose): Promise<void>`. `transpose` is the song's saved transpose
 //   in the main API (0 when it has none).
@@ -30,6 +31,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createApp } from '../src/app.ts';
 
 export type MakeScore = Parameters<typeof createApp>[0]['makeScore'];
+export type Convert = Parameters<typeof createApp>[0]['convert'];
 export type SheetStatus = 'missing' | 'queued' | 'processing' | 'ready' | 'failed';
 export interface Sheet {
   status: SheetStatus;
@@ -81,6 +83,9 @@ export async function writeScore(dir: string, xml: string = SCORE_XML, timemap: 
 }
 
 export const instantMakeScore: MakeScore = (_songId, dir) => writeScore(dir);
+
+/** The default fake `convert`: no Java or Python runs, the same MusicXML comes back for any input. */
+export const instantConvert: Convert = async () => SCORE_XML;
 
 export async function until(check: () => boolean | Promise<boolean>, what: string): Promise<void> {
   const deadline = Date.now() + POLL_TIMEOUT_MS;
@@ -182,6 +187,11 @@ interface Latch {
   open: () => void;
 }
 
+interface Started {
+  url: string;
+  close: () => Promise<void>;
+}
+
 /**
  * Per-file fixture: one temp root (removed afterwards), one fake main API, a fresh data dir per
  * call, and sheet servers that are drained of running jobs and closed after each test.
@@ -229,6 +239,14 @@ export function useSheetServers() {
     if (!server) return;
     running.delete(url);
     await closeServer(server);
+  }
+
+  async function startApp(options: Parameters<typeof createApp>[0]): Promise<Started> {
+    const server = createApp(options).listen(0);
+    await once(server, 'listening');
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    running.set(url, server);
+    return { url, close: () => close(url) };
   }
 
   before(async () => {
@@ -299,16 +317,13 @@ export function useSheetServers() {
     },
 
     /** `mainApi` replaces the fake main API, for tests of a main API that misbehaves. */
-    async start(
-      dataDir: string,
-      makeScore: MakeScore = instantMakeScore,
-      mainApi: string = mainUrl,
-    ): Promise<{ url: string; close: () => Promise<void> }> {
-      const server = createApp({ dataDir, mainApi, makeScore }).listen(0);
-      await once(server, 'listening');
-      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-      running.set(url, server);
-      return { url, close: () => close(url) };
+    start(dataDir: string, makeScore: MakeScore = instantMakeScore, mainApi: string = mainUrl): Promise<Started> {
+      return startApp({ dataDir, mainApi, makeScore, convert: instantConvert });
+    },
+
+    /** An app whose `convert` is the given fake; `makeScore` and the main API are the defaults. */
+    startConverting(dataDir: string, convert: Convert, makeScore: MakeScore = instantMakeScore): Promise<Started> {
+      return startApp({ dataDir, mainApi: mainUrl, makeScore, convert });
     },
   };
 }
