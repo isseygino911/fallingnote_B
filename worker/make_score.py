@@ -16,9 +16,10 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict, deque
 from fractions import Fraction
+from functools import cache
 from itertools import product
 from math import ceil, floor
 from pathlib import Path
@@ -96,6 +97,10 @@ MAX_BAR = 6  # beats, at the most
 FOUR_LEADS = (0.95, 1.1)  # times the lead of bars of two that bars of four need, of plain beats and of dotted ones
 NEW_HARMONY = 4.0  # what a beat of all new notes adds to its sounding like the first of a bar
 LEGATO = 0.5  # a note held this share of the way to the next one is written as reaching it
+LEGATO_LATE = 0.12  # seconds; a note let go this long after the next one is struck is still written as reaching it
+SNAP_BACK = 0.09  # seconds; a note let go this long after an eighth or a beat is written as ending on it
+KEY_BARS = 8  # bars a key is found over, and so the fewest it holds for
+KEY_MARGIN = 0.1  # of music21's fit of a key to notes: how much better than the key in force another fits to take over
 RUN_BEATS = (4, 2, 1)  # beats a run of even notes that no grid has can take
 RUN_PARTS = (13, 11, 7, 5)  # even parts such a run divides them in
 RUN_SLOWEST = 0.18  # seconds from a note of such a run to the next: slower even notes keep a time of their own
@@ -692,11 +697,18 @@ def bar_of(weights: np.ndarray, dotted: bool, fast: bool) -> tuple[int, int, boo
     return (4, four[1], False) if fast or four[0] > FOUR_LEADS[dotted] * two[0] else (2, two[1], False)
 
 
-def written_ends(positions: np.ndarray, ends: np.ndarray, step: int, triplets: bool) -> np.ndarray:
+def next_onsets(positions: np.ndarray) -> np.ndarray:
+    """Where the next note of a staff is struck after each of its notes, or infinity after the last."""
+    onsets = np.unique(positions)
+    return np.append(onsets, np.inf)[np.searchsorted(onsets, positions, "right")]
+
+
+def written_ends(positions: np.ndarray, ends: np.ndarray, step: int, triplets: bool, tempo: np.ndarray) -> np.ndarray:
     """Where each note of a staff is written as ending, in tatums; `ends` are where they were let go.
 
-    A note let go late enough on the way to the next one reaches it. Any other end is on the grid of `step` tatums.
-    With `triplets`, a note in thirds of a beat stays inside its beat, so no tuplet crosses a beat.
+    A note let go late enough on the way to the next one, or a moment after it, reaches it. Any other end is on the
+    grid of `step` tatums, and one a moment after two steps or a beat is on that. `tempo` is the tatums a second
+    around each note. With `triplets`, a note in thirds of a beat stays inside its beat, so no tuplet crosses a beat.
     """
     # the notes of a chord are let go a little apart, and still end together
     order = np.lexsort((ends, positions))
@@ -704,12 +716,13 @@ def written_ends(positions: np.ndarray, ends: np.ndarray, step: int, triplets: b
     together = np.empty(len(order), dtype=int)
     together[order] = np.cumsum(apart) - 1
     ends = (np.bincount(together, ends) / np.bincount(together))[together]
-    onsets = np.unique(positions)
-    following = np.append(onsets, np.inf)[np.searchsorted(onsets, positions, "right")]
-    legato = (ends >= positions + LEGATO * (following - positions)) & (ends <= following + step)
+    following = next_onsets(positions)
+    legato = (ends >= positions + LEGATO * (following - positions)) & (ends <= following + np.maximum(step, LEGATO_LATE * tempo))
     # a note off the grid of `step` is on a finer one, and is at least one step of that long
-    finer = np.where(positions % step == 0, step, np.where(positions % 3 == 0, 3, 4))
-    on_step = np.maximum(np.round(ends / step) * step, positions + finer)
+    finer = np.where(positions % step == 0, step, np.where(positions % 3 == 0, np.maximum(np.gcd(positions, step), 3), 4))
+    strong = np.maximum(ends // (2 * step) * (2 * step), ends // TATUMS * TATUMS)
+    snapped = np.where(ends - strong <= SNAP_BACK * tempo, strong, ends)
+    on_step = np.maximum(np.round(snapped / step) * step, positions + finer)
     written = np.where(legato, following, on_step)
     if triplets:
         beat_end = (positions // TATUMS + 1) * TATUMS
@@ -719,6 +732,104 @@ def written_ends(positions: np.ndarray, ends: np.ndarray, step: int, triplets: b
         odd_end = ~in_thirds & (written % 3 != 0) & ~((positions % TATUMS == 0) & (written < beat_end))
         written = np.where(in_thirds, thirds, np.where(odd_end, on_step, written))
     return written.astype(int)
+
+
+def filled(positions: np.ndarray, written: np.ndarray, eighth: int, triplets: bool) -> np.ndarray:
+    """Where the notes of a staff end for no short rest to follow a short note; `written` is where they ended.
+
+    A note before a silence lasts to the next point of `eighth` tatums or the next beat, whichever is first, and no
+    further than the next note. With `triplets`, a note in thirds of a beat, or one that ends or would end on one, ends
+    where it did: the rest after it is then a value of the triplet too.
+    """
+    following = next_onsets(positions)
+    point = np.minimum(np.ceil(written / eighth) * eighth, np.ceil(written / TATUMS) * TATUMS)
+    target = np.minimum(point, following)
+    plain = (positions % 3 == 0) & (written % 3 == 0) & (target % 3 == 0) if triplets else True
+    return np.where((written < following) & plain, target, written).astype(int)
+
+
+def two_lines(starts: np.ndarray, stops: np.ndarray) -> np.ndarray:
+    """Where the notes of a staff stop for no more than two of its chords to sound at a time.
+
+    One line is of the notes held over later ones, and the other of the notes that move. A note struck while one is
+    held stops at the next one at the latest, and the notes struck together stop at two places at the most.
+    """
+    stops = stops.copy()
+    struck = defaultdict(list)
+    for note, start in enumerate(starts):
+        struck[start].append(note)
+    held = -np.inf  # where the line of held notes is free from
+    for start, following in zip(sorted(struck), [*sorted(struck)[1:], None]):
+        notes = np.array(struck[start])
+        longest = max(stops[notes])
+        if held > start:
+            stops[notes] = longest if following is None else min(longest, following)
+            continue
+        over = stops[notes] > following if following is not None else np.zeros(len(notes), dtype=bool)
+        hold = over if over.any() else stops[notes] == longest
+        stops[notes[hold]] = held = longest
+        if not hold.all():
+            stops[notes[~hold]] = max(stops[notes[~hold]])
+    return stops
+
+
+def key_fits(notes: list[Note]) -> dict[int, tuple[float, key.Key]]:
+    """For each signature, as its sharps out of twelve: how well its key that fits the notes best does, and that key.
+
+    D flat major is music21's C sharp major, which is written here with the fewer signs.
+    """
+    best = estimated_key(notes)
+    fits = {}
+    for candidate in [best, *best.alternateInterpretations]:
+        fit = candidate.correlationCoefficient
+        if abs(candidate.sharps) > 6:
+            candidate = key.Key(candidate.tonic.getEnharmonic().name, candidate.mode)
+        fits[candidate.sharps % 12] = max(fits.get(candidate.sharps % 12, (fit, candidate)), (fit, candidate), key=lambda way: way[0])
+    return fits
+
+
+def local_keys(notes: list[Note], sign: meter.TimeSignature) -> list[tuple[Fraction, key.Key]]:
+    """The keys of notes in bars of one time signature, each with the bar line it starts at.
+
+    The key of all the notes holds until another signature fits the `KEY_BARS` bars from a bar line on far better, and
+    has more of their notes in its scale: a tune in a mode fits the key of another signature, and has none of its signs.
+    Those bars can still have some of the old key in them. The new key is then the one that fits best the bars from
+    any of them on, and it starts at the first of them whose own notes it fits better than the old one, and those of
+    that bar and the next too: a bar of a note or two fits any key.
+    """
+    bar = Fraction(sign.barDuration.quarterLength)
+    notes = sorted(notes)
+    starts = [offset for offset, _, _ in notes]
+
+    def window(first: int, bars: int) -> list[Note]:
+        return notes[bisect_left(starts, first * bar) : bisect_left(starts, (first + bars) * bar)]
+
+    @cache
+    def fits(first: int, bars: int) -> dict[int, tuple[float, key.Key]]:
+        return key_fits(window(first, bars) or notes)
+
+    def in_scale(first: int, signature: key.Key) -> int:
+        scale = {degree.pitchClass for degree in signature.pitches}
+        return sum(midi % 12 in scale for _, _, midi in window(first, KEY_BARS))
+
+    _, current = max(key_fits(notes).values(), key=lambda way: way[0])
+    keys = {Fraction(0): current}
+    windows = starts[-1] // bar + 1 - KEY_BARS + 1
+    first = 0
+    while first < windows:
+        here = fits(first, KEY_BARS)
+        ahead = range(first, min(first + KEY_BARS, windows))
+        first += 1
+        if max(fit for fit, _ in here.values()) - here[current.sharps % 12][0] < KEY_MARGIN:
+            continue
+        _, new = max((way for start in ahead for way in fits(start, KEY_BARS).values()), key=lambda way: way[0])
+        old, sharps = current.sharps % 12, new.sharps % 12
+        if sharps == old or in_scale(ahead[0], new) <= in_scale(ahead[0], current):
+            continue
+        start = next((b for b in ahead if all(fits(b, bars)[sharps][0] > fits(b, bars)[old][0] for bars in (1, 2))), ahead[0])
+        keys[start * bar] = current = new
+        first = start + KEY_BARS
+    return key_changes(keys, [(Fraction(0), sign)])
 
 
 def off_line(at: np.ndarray, struck: np.ndarray) -> tuple[float, np.ndarray]:
@@ -799,11 +910,25 @@ def player_score(notes_file: dict, transpose: int = 0) -> tuple[stream.Score, li
     positions = places[chord_of]
     let_go = np.interp(ends, line_times, line_places)
     staves = [pitches >= MIDDLE_C, pitches < MIDDLE_C]
-    written = np.empty(len(positions), dtype=int)
-    for staff_notes in staves:
-        written[staff_notes] = written_ends(positions[staff_notes], let_go[staff_notes], 4 if dotted else 6, not dotted)
+    tempo = TATUMS / beats[chord_of]
+
+    def ends_on(step: int) -> np.ndarray:
+        written = np.empty(len(positions), dtype=int)
+        for staff_notes in staves:
+            written[staff_notes] = written_ends(positions[staff_notes], let_go[staff_notes], step, not dotted, tempo[staff_notes])
+        return written
+
+    # the bars are found with the ends on parts of a beat, as how long a beat is in quarters comes with them
+    part = 4 if dotted else 6
+    written = ends_on(part)
     size, phase, eighths = bar_of(beat_weights(positions, written, pitches), dotted, not dotted and usual < FAST_BEAT)
     beat_quarters = (Fraction(3, 2) if dotted else Fraction(1, 2) if eighths else Fraction(1)) / per
+    # a shorter end than a sixteenth note is hard to read, however short the beat
+    eighth_note = int(TATUMS / 2 / beat_quarters)
+    if eighth_note // 2 > part:
+        written = ends_on(eighth_note // 2)
+    for staff_notes in staves:
+        written[staff_notes] = filled(positions[staff_notes], written[staff_notes], eighth_note, not dotted)
     count, unit = (3 * size, 8 * per) if dotted else (size, 8 * per) if eighths else (size, 4 * per)
     if not (dotted or eighths) and size > per and size % per == 0:
         # four halves of a beat are two beats
@@ -828,6 +953,8 @@ def player_score(notes_file: dict, transpose: int = 0) -> tuple[stream.Score, li
             # and a note from before the run that ends among its parts would leave a rest that has none
             into = staff_notes & (starts < start) & (stops > start) & (stops < end)
             stops[into] = start
+    for staff_notes in staves:
+        stops[staff_notes] = two_lines(starts[staff_notes], stops[staff_notes])
 
     def quarters(tatums: int | Fraction) -> Fraction:
         return Fraction(tatums) / TATUMS * beat_quarters
@@ -850,7 +977,7 @@ def player_score(notes_file: dict, transpose: int = 0) -> tuple[stream.Score, li
     if seconds[0] < 0:
         # the first bar starts before the recording does: the anchors start where the recording does
         anchors = [[round(float(np.interp(0, times, beat_starts)), 6), 0.0], *(anchor for anchor in anchors if anchor[1] > 0)]
-    return piano_score(*notes, [], [(Fraction(0), sign)]), anchors
+    return piano_score(*notes, local_keys(notes[0] + notes[1], sign), [(Fraction(0), sign)]), anchors
 
 
 def make_score(args: argparse.Namespace) -> None:

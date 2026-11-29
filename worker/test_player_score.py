@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
-from music21 import clef, meter, stream
+from music21 import clef, key, meter, note, stream
 
 import make_score
 from make_score import BadInput, player_score, write_score
@@ -27,6 +27,20 @@ BASS = [36, 43, 41, 38]
 ROLLED_CHORD = [61, 64, 68, 70]
 ROLL_STEP = 0.008  # seconds between the notes of a rolled chord
 ROUND_TRIP_TOLERANCE = 0.05  # seconds
+OVERLAP = 0.06  # seconds a legato note is held into the next, or a note is let go after its beat
+DETACHED = 0.08  # seconds a short detached chord sounds
+BEAT_SECONDS = 0.6  # a quarter note at the default 100 bpm
+SIXTEENTH = 0.25  # quarters
+EIGHTH = 0.5  # quarters
+ARPEGGIO = [43, 47, 50, 47]  # in the bass staff, over the held bass note
+MAX_VOICES = 2  # what a staff is written in at most
+MAJOR_SCALE = [0, 2, 4, 5, 7, 9, 11]  # semitones above the tonic
+# semitones above the tonic of the bass note of each bar: I V iii V. The tonic is not most of the piece, and the
+# bass has no fourth, which the key estimate would take for a key a fifth below
+PROGRESSION = [0, 7, 4, 7]
+BARS_PER_KEY = 16  # bars a piece stays in a key
+KEY_CHANGE_SLACK = 4  # quarters the written key change may be off the bar where the new key starts
+D_FLAT_SHARPS = -5
 # the notes of a tuplet to the notes they take the time of: triplets, and the runs Verovio is seen to play as written
 TUPLETS = {(3, 2), (5, 4), (7, 4), (11, 8), (13, 8)}
 # (offset in beats, length in beats) of each bar of the melody, in turn
@@ -77,6 +91,21 @@ def performance(events: list[Event], tempo: Tempo = steady(100), jitter: float =
     return {"version": 1, "duration": max(n["t"] + n["d"] for n in notes), "notes": notes, "pedals": []}
 
 
+def held_past_ends(events: list[Event], overshoot_of: Callable[[Event], float]) -> dict:
+    """The notes.json of `events` at 100 bpm, each held its full length and `overshoot_of(event)` seconds more."""
+    notes = [
+        {
+            "t": LEAD_IN + event[0] * BEAT_SECONDS,
+            "d": event[1] * BEAT_SECONDS + overshoot_of(event),
+            "p": event[2],
+            "v": event[3],
+        }
+        for event in events
+    ]
+    notes.sort(key=lambda n: n["t"])
+    return {"version": 1, "duration": max(n["t"] + n["d"] for n in notes), "notes": notes, "pedals": []}
+
+
 def four_four_events(bars: int = BARS) -> list[Event]:
     """A bass note on every downbeat under a melody of quarters and eighths."""
     events = []
@@ -95,6 +124,35 @@ def eighth_note_events() -> list[Event]:
     return events
 
 
+def detached_chord_events() -> list[Event]:
+    """A bass note on every beat, under a chord on every eighth."""
+    events = [(beat, 1, BASS[(beat // 4) % len(BASS)], 0.9) for beat in range(BEATS)]
+    for k in range(2 * BEATS):
+        root = MELODY[k % len(MELODY)]
+        events += [(k / 2, 0.5, pitch, 0.6) for pitch in (root, root + 4, root + 7)]
+    return events
+
+
+def arpeggio_events() -> list[Event]:
+    """A bass note held for each bar, under eighth notes that move in the same staff."""
+    events = [(4 * bar, 4, 36, 0.9) for bar in range(BARS)]
+    events += [(k / 2, 0.5, ARPEGGIO[k % len(ARPEGGIO)], 0.6) for k in range(2 * BEATS)]
+    return events
+
+
+def key_events(tonic: int, first_bar: int, bars: int, chromatic_bar: int | None = None) -> list[Event]:
+    """A bass note held for each bar of `bars` bars from `first_bar`, going round the chords of the key of pitch class
+    `tonic`, under a melody that walks through its whole scale, or runs up in semitones in `chromatic_bar`."""
+    events = []
+    for bar in range(first_bar, first_bar + bars):
+        events.append((4 * bar, 4, 36 + tonic + PROGRESSION[bar % len(PROGRESSION)], 0.9))
+        if bar == chromatic_bar:
+            events += [(4 * bar + k / 2, 0.5, 72 + tonic + k, 0.6) for k in range(8)]
+        else:
+            events += [(4 * bar + k, 1, 72 + tonic + MAJOR_SCALE[(3 * bar + k) % 7], 0.6) for k in range(4)]
+    return events
+
+
 def triplet_events() -> list[Event]:
     """Eighth-note triplets on the first and third beat of each bar, quarters on the others."""
     events = []
@@ -109,6 +167,18 @@ def triplet_events() -> list[Event]:
         for beat in (1, 3):
             events.append((start + beat, 1, MELODY[step % len(MELODY)], 0.6))
             step += 1
+    return events
+
+
+def gapped_triplet_events() -> list[Event]:
+    """Every other bar starts with a triplet and then one with a rest for its middle note; all else is quarters."""
+    events = []
+    for bar in range(BARS):
+        start = 4 * bar
+        events.append((start, 4, BASS[bar % len(BASS)], 0.9))
+        thirds = [] if bar % 2 else [third / 3 for third in (0, 1, 2, 3, 5)]
+        events += [(start + offset, 1 / 3, MELODY[index], 0.6) for index, offset in enumerate(thirds)]
+        events += [(start + beat, 1, MELODY[beat], 0.6) for beat in range(len(thirds) // 2, 4)]
     return events
 
 
@@ -242,6 +312,27 @@ def time_signature(score: stream.Score) -> str:
     return score.parts[0].flatten().getElementsByClass(meter.TimeSignature).first().ratioString
 
 
+def visible_voices(bar: stream.Measure) -> int:
+    """How many voices of the bar have a note in them, a bar with no voices being one."""
+    voices = list(bar.voices)
+    if not voices:
+        return 1
+    return sum(1 for voice in voices if any(not isinstance(item, note.Rest) for item in voice.notesAndRests))
+
+
+def between_first_and_last_note(part: stream.Part) -> list[note.GeneralNote]:
+    """The notes and rests of the staff from its first note to its last, leaving out the bar padding before and after."""
+    flat = part.flatten()
+    offsets = [float(flat.elementOffset(item)) for item in flat.notes]
+    return [item for item in flat.notesAndRests if min(offsets) <= float(flat.elementOffset(item)) <= max(offsets)]
+
+
+def key_signatures(score: stream.Score) -> list[tuple[float, int]]:
+    """(offset in quarters, sharps) of each key signature of the treble staff; flats are negative."""
+    flat = score.parts[0].flatten()
+    return [(float(flat.elementOffset(item)), item.sharps) for item in flat.getElementsByClass(key.KeySignature)]
+
+
 class PlayerScoreCase(unittest.TestCase):
     def assert_exact_positions(self, events: list[Event], **played) -> stream.Score:
         score, _ = player_score(performance(events, **played))
@@ -339,6 +430,16 @@ class WrittenValueTest(PlayerScoreCase):
     def test_marks_where_every_tuplet_starts_and_stops(self):
         self.assertEqual(badly_marked(self.score), [])
 
+    def test_writes_plain_and_triplet_values_around_a_triplet_with_a_rest_for_its_middle_note(self):
+        score = self.assert_exact_positions(gapped_triplet_events())
+        self.assertEqual(odd_values(score), [])
+        self.assertEqual(badly_marked(score), [])
+
+    def test_leaves_a_note_that_ends_on_a_third_of_a_beat_where_it_ends_before_a_rest(self):
+        # a longer one would leave a rest that is no value of the triplet: from half the beat to its last third
+        ends = make_score.filled(np.array([0, 16]), np.array([8, 24]), make_score.TATUMS // 2, True)
+        self.assertEqual(list(ends), [8, 24])
+
 
 class WrittenFileTest(unittest.TestCase):
     """What Verovio reads: a voice that does not fill its bar, or a tuplet it does not know, moves every note after it."""
@@ -373,6 +474,74 @@ class LayoutTest(PlayerScoreCase):
         notes = sounding(self.score)
         self.assertTrue(all((pitch >= MIDDLE_C) == (staff == 0) for _, pitch, staff in notes))
         self.assertEqual({staff for *_, staff in notes}, {0, 1})
+
+
+class ReadabilityTest(unittest.TestCase):
+    """Lengths, voices and key signatures a pianist can read: a note held a little past its end is written as if let go on it."""
+
+    def test_writes_a_legato_eighth_note_line_as_plain_eighths_in_one_voice_without_rests(self):
+        notes_file = held_past_ends(eighth_note_events(), lambda event: OVERLAP if event[1] < 1 else 0)
+        treble = player_score(notes_file)[0].parts[0]
+        items = list(treble.recurse().notesAndRests)
+        self.assertEqual([bar for bar in treble[stream.Measure] if visible_voices(bar) != 1], [])
+        self.assertGreaterEqual(min(item.quarterLength for item in items), SIXTEENTH)
+        self.assertEqual([item for item in items if isinstance(item, note.Rest)], [])
+
+    def test_writes_a_note_let_go_just_after_its_beat_as_ending_on_the_beat(self):
+        late = (5, 1)
+        notes_file = held_past_ends(four_four_events(), lambda event: OVERLAP if event[:2] == late else 0)
+        treble = player_score(notes_file)[0].parts[0].flatten()
+        held = [item for item in treble.notes if float(treble.elementOffset(item)) == late[0]]
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0].quarterLength, late[1])
+        self.assertIsNone(held[0].tie)
+        self.assertEqual([item for item in treble.getElementsByClass(note.Rest) if float(treble.elementOffset(item)) == sum(late)], [])
+
+    def test_writes_a_held_bass_under_a_moving_arpeggio_in_at_most_two_voices(self):
+        notes_file = held_past_ends(arpeggio_events(), lambda event: OVERLAP if event[1] < 1 else 0)
+        bass = player_score(notes_file)[0].parts[1]
+        voices = [visible_voices(bar) for bar in bass[stream.Measure]]
+        self.assertTrue(voices)
+        self.assertLessEqual(max(voices), MAX_VOICES)
+
+    def test_writes_short_detached_chords_an_eighth_apart_as_eighths_without_sixteenths_or_rests(self):
+        notes_file = held_past_ends(detached_chord_events(), lambda event: DETACHED - event[1] * BEAT_SECONDS if event[1] < 1 else 0)
+        items = between_first_and_last_note(player_score(notes_file)[0].parts[0])
+        self.assertTrue(items)
+        self.assertEqual({item.quarterLength for item in items}, {EIGHTH})
+        self.assertEqual([item for item in items if isinstance(item, note.Rest)], [])
+
+
+class KeyChangeTest(unittest.TestCase):
+    def test_changes_from_c_major_to_d_flat_major_at_the_bar_where_d_flat_starts_and_spells_it_with_flats(self):
+        events = key_events(0, 0, BARS_PER_KEY) + key_events(1, BARS_PER_KEY, BARS_PER_KEY)
+        score, _ = player_score(performance(events))
+        signatures = key_signatures(score)
+        self.assertEqual(signatures[0], (0, 0))
+        changes = [offset for offset, sharps in signatures if sharps == D_FLAT_SHARPS]
+        self.assertTrue(changes)
+        change = changes[0]
+        self.assertAlmostEqual(change, 4 * BARS_PER_KEY, delta=KEY_CHANGE_SLACK)
+        self.assertEqual(change % 4, 0)
+        sharp = [
+            pitch.nameWithOctave
+            for part in score.parts
+            for item in part.flatten().notes
+            if part.flatten().elementOffset(item) >= change
+            for pitch in item.pitches
+            if "#" in pitch.name
+        ]
+        self.assertEqual(sharp, [])
+
+    def test_writes_the_seven_sharps_of_c_sharp_major_as_the_five_flats_of_d_flat_major(self):
+        # music21 takes these notes for C sharp major
+        score, _ = player_score(performance(key_events(1, 0, BARS_PER_KEY)))
+        self.assertEqual(key_signatures(score), [(0, D_FLAT_SHARPS)])
+
+    def test_keeps_one_key_signature_through_a_single_chromatic_bar(self):
+        events = key_events(0, 0, 2 * BARS_PER_KEY, chromatic_bar=BARS_PER_KEY)
+        score, _ = player_score(performance(events))
+        self.assertEqual({sharps for offset, sharps in key_signatures(score)}, {0})
 
 
 class TimemapTest(PlayerScoreCase):
