@@ -6,7 +6,7 @@ from pathlib import Path
 
 import mido
 
-from make_score import finish_score, timemap, write_midi
+from make_score import drop_chord_beams, finish_score, timemap, write_midi
 
 PEDAL = "<direction><direction-type><pedal type=\"start\"/></direction-type></direction>"
 WORDS = "<direction><direction-type><words>dolce</words></direction-type></direction>"
@@ -103,3 +103,16 @@ class FinishScoreTest(unittest.TestCase):
         with self.assertRaises(SystemExit) as failure:
             self.finish(score_xml(key=""), "Title")
         self.assertIn("key signature", failure.exception.code)
+
+
+class DropChordBeamsTest(unittest.TestCase):
+    def test_keeps_beams_only_on_the_first_note_of_a_chord(self):
+        root = ET.fromstring(
+            "<measure>"
+            "<note><beam number='1'>begin</beam></note>"
+            "<note><chord/><beam number='1'>begin</beam></note>"
+            "<note><beam number='1'>end</beam></note>"
+            "</measure>"
+        )
+        drop_chord_beams(root)
+        self.assertEqual([[b.text for b in n.findall("beam")] for n in root.iter("note")], [["begin"], [], ["end"]])

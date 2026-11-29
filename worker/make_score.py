@@ -171,8 +171,21 @@ def midi_score(args: argparse.Namespace) -> None:
         finish_score(duet_out / "score.musicxml", args.out, "")
 
 
+def drop_chord_beams(root: ET.Element) -> None:
+    """Keeps beams on a chord's first note only. Audiveris repeats them on the other notes, and Verovio then drops notes."""
+    for note in root.iter("note"):
+        if note.find("chord") is not None:
+            for beam in note.findall("beam"):
+                note.remove(beam)
+
+
 def mxl_score(args: argparse.Namespace) -> None:
-    args.out.write_bytes(read_mxl(args.mxl))
+    try:
+        root = ET.fromstring(read_mxl(args.mxl))
+    except ET.ParseError as err:
+        raise BadInput(f"not readable MusicXML: {err!r}") from err
+    drop_chord_beams(root)
+    ET.ElementTree(root).write(args.out, encoding="UTF-8", xml_declaration=True)
 
 
 def main() -> None:
