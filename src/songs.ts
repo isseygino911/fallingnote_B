@@ -9,6 +9,24 @@ const ID_PATTERN = /^[0-9a-f-]{36}$/;
 
 export const isSongId = (id: string) => ID_PATTERN.test(id);
 
+/** Written beside `file` and renamed over it, so a crash or a failed write never leaves half a file. */
+export function writeAtomic(file: string, data: string): void {
+  const temp = `${file}.tmp`;
+  fs.writeFileSync(temp, data);
+  fs.renameSync(temp, file);
+}
+
+export const writeJson = (file: string, value: unknown) => writeAtomic(file, JSON.stringify(value, null, 2));
+
+/** Gives the ISO time for a createdAt. It doubles as the sort key, so each one is later than the one before. */
+export function createClock(): () => string {
+  let last = 0;
+  return () => {
+    last = Math.max(Date.now(), last + 1);
+    return new Date(last).toISOString();
+  };
+}
+
 export type SongStore = ReturnType<typeof createSongStore>;
 
 /** The songs on disk, one directory each under `<dataDir>/songs`; the only code that reads or writes a song's meta. */
@@ -30,12 +48,7 @@ export function createSongStore(dataDir: string) {
     }
   }
 
-  /** Written beside meta.json and renamed over it, so a crash never leaves half a file. */
-  function write(meta: SongMeta): void {
-    const temp = `${metaPath(meta.id)}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(meta, null, 2));
-    fs.renameSync(temp, metaPath(meta.id));
-  }
+  const write = (meta: SongMeta) => writeJson(metaPath(meta.id), meta);
 
   /** Read-modify-write in one synchronous step; a song deleted meanwhile stays deleted. */
   function update(id: string, change: (meta: SongMeta) => void): SongMeta | undefined {

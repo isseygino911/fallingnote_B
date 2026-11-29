@@ -14,6 +14,7 @@ MIDI file) into MusicXML, for the transpose page.
   - `app.ts` — song routes and the transcription queue; puts the app together
   - `songs.ts` — the song store, the only code that reads or writes a song's meta
   - `sheets.ts` — score and conversion routes and their one-at-a-time queue
+  - `uploads.ts` — the uploaded sheets kept for the Sheets page, and their routes
   - `guard.ts` — which hosts and origins may use the API
   - `pipeline.ts` — a song: yt-dlp → ffmpeg → `transcribe.py`
   - `score.ts` — a song's score: `make_score.py`
@@ -27,6 +28,7 @@ MIDI file) into MusicXML, for the transpose page.
   frontend repo at `src/shared/`, so change both together
 - `data/songs/<id>/` — `meta.json`, `notes.json`, `audio.m4a` (not committed)
 - `data/sheets/<id>/` — `meta.json`, `score.musicxml`, `timemap.json` (not committed)
+- `data/library/<id>/` — `meta.json`, `score.musicxml`: an uploaded sheet (not committed)
 - `docs/plans/` — design plans
 
 ## Prerequisites
@@ -104,11 +106,32 @@ An id that is not in the song id format is a 400.
 
 | Route | Behaviour |
 |---|---|
+| `GET /api/sheets` | The ready scores whose song still exists, newest first: `[{ songId, title, transpose, key, madeAt }]`, with the song's `title` and key (`keyOverride`, else `detectedKey`), the `transpose` the score is written in, and `madeAt`, when it was finished (ISO). |
 | `POST /api/sheets/:songId` | Starts making the score unless one is queued, processing or ready; a failed score is retried, and a ready score is remade when the song's saved transpose has changed. The score is written in that transposed key. Returns the status object: 202 when a job was started, 200 otherwise. 404 if there is no such song. |
-| `GET /api/sheets/:songId` | The status object `{ status, title?, transpose?, progress?, error? }`, where `status` is `missing`, `queued`, `processing`, `ready` or `failed`, and `progress` (0–1) is there while processing. An unknown id is `missing`, not a 404. A job cut off by a restart is `failed` with error `interrupted`. |
+| `GET /api/sheets/:songId` | The status object `{ status, title?, transpose?, progress?, error?, madeAt? }`, where `status` is `missing`, `queued`, `processing`, `ready` or `failed`, and `progress` (0–1) is there while processing. An unknown id is `missing`, not a 404. A job cut off by a restart is `failed` with error `interrupted`. |
 | `GET /api/sheets/:songId/score` | The MusicXML (`application/vnd.recordare.musicxml+xml`). 404 unless ready. |
 | `GET /api/sheets/:songId/timemap` | JSON `[[quarter, seconds], …]`, strictly increasing in both columns. 404 unless ready. |
 | `DELETE /api/sheets/:songId` | Cancels the song's score job if one is queued or running and removes the cached score. 204. |
 | `POST /api/convert?name=<file name>` | The raw file as the body (up to 50 MB); `name` picks the kind by extension: `.pdf`, `.png`, `.jpg`, `.jpeg` are read by Audiveris (about 10 s a page), `.mxl` is unzipped, `.mid`, `.midi` are read with mido and become a two-staff piano score with music21. Answers 200 with a stream of JSON lines (`application/x-ndjson`): `{"progress": 0–1}` as it works, then one last line, `{"musicXml": …}` or `{"error": …, "status": 422 or 500}`, where 422 means no music was recognised or the file could not be read. Nothing is stored. Before the stream starts, a plain JSON error: 400 for another extension or an empty body, 413 over the limit. Runs on the same one-at-a-time queue as the scores; the client leaving cancels it. |
 
 The sheet page plays `GET /api/songs/:id/audio`.
+
+### Uploaded sheets
+
+The sheets read on the transpose page, kept as MusicXML. On every `:id` route,
+an id that is not a UUID is a 400 and an unknown one a 404.
+
+| Route | Behaviour |
+|---|---|
+| `POST /api/library` | JSON `{ fileName, kind, musicXml, settings }` (up to 50 MB), where `kind` is `pdf`, `picture`, `musicxml`, `mxl` or `midi` and `settings` is the transposer's settings (see below) with a non-empty `title`, which becomes the sheet's title. Saves the sheet and returns its meta, 201. A sheet with the same `fileName` is replaced instead: same id, new score and settings, `createdAt` now, 200. 400 for a missing, empty or wrong field, 413 over the limit. If the sheet cannot be written, 500: a new sheet leaves nothing behind and a replaced one keeps its old score. |
+| `GET /api/library` | Every uploaded sheet's meta, newest first. |
+| `GET /api/library/:id` | The meta: `{ id, title, fileName, kind, createdAt, settings }`. |
+| `GET /api/library/:id/score` | The MusicXML (`application/vnd.recordare.musicxml+xml`). |
+| `PATCH /api/library/:id` | JSON (up to 64 KB) with any of `title` (non-empty) and `settings` (see below), which replaces the saved one. The title and `settings.title` are kept the same: `title` wins and sets both; without it a non-empty `settings.title` does; an empty or blank `settings.title` keeps the last title. Returns the meta. 400 otherwise, 413 over the limit. |
+| `DELETE /api/library/:id` | Removes the sheet. 204. |
+
+`settings` is a JSON object under 16 KB, stored as it comes once its shape is
+checked: `to`, a key `{ fifths: <number>, mode: "major" or "minor" }`;
+`direction`, one of `nearest`, `up` or `down`; `octaves`, an integer; `shown`,
+an array of part ids (strings); `clefs`, an object; and optionally `from`, a
+key like `to`. Anything else in it is kept as it is.

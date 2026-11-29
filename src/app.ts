@@ -8,7 +8,8 @@ import type { Key, NotesFile, SongMeta, SongSource, SongStatus } from '../shared
 import { createGuard } from './guard.ts';
 import { createSheets } from './sheets.ts';
 import type { Convert, MakeScore } from './sheets.ts';
-import { NOTES_FILE, createSongStore } from './songs.ts';
+import { NOTES_FILE, createClock, createSongStore } from './songs.ts';
+import { createUploads } from './uploads.ts';
 import { eachPercent } from './worker.ts';
 
 export type ProcessSong = (
@@ -111,8 +112,7 @@ export function createApp(opts: {
   }
 
   let queue = Promise.resolve();
-  /** createdAt doubles as the sort key, so it must be strictly increasing. */
-  let lastCreated = 0;
+  const now = createClock();
 
   const uploadsDir = path.join(opts.dataDir, 'uploads');
   // anything still here was orphaned by a crash mid-upload
@@ -129,7 +129,8 @@ export function createApp(opts: {
   const app = express();
   app.use('/api', createGuard(opts.allowedOrigins ?? []));
   app.use('/api', sheets.router);
-  // the sheet routes read their bodies themselves
+  app.use('/api', createUploads({ dataDir: opts.dataDir }));
+  // the sheet and library routes read their bodies themselves
   app.use('/api/songs', express.json());
 
   app.param('id', (req, res, next, id: string) => {
@@ -163,13 +164,12 @@ export function createApp(opts: {
       fs.renameSync(req.file.path, uploadPath);
     }
 
-    lastCreated = Math.max(Date.now(), lastCreated + 1);
     const meta: SongMeta = {
       id,
       title: placeholderTitle(source),
       source,
       status: 'queued',
-      createdAt: new Date(lastCreated).toISOString(),
+      createdAt: now(),
     };
     songs.write(meta);
     const controller = new AbortController();

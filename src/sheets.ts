@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { NOTES_FILE, isSongId } from './songs.ts';
+import { NOTES_FILE, isSongId, writeJson } from './songs.ts';
 import type { SongStore } from './songs.ts';
 import { eachPercent } from './worker.ts';
 
@@ -38,14 +38,16 @@ interface Sheet {
   transpose?: number;
   /** set when status is 'failed' */
   error?: string;
+  /** when the score was finished, ISO; set when status is 'ready' */
+  madeAt?: string;
 }
 
 /** What a sheet takes from its song. */
 type Song = Pick<Sheet, 'title' | 'transpose'>;
 
-const MUSICXML_TYPE = 'application/vnd.recordare.musicxml+xml';
+export const MUSICXML_TYPE = 'application/vnd.recordare.musicxml+xml';
 const NDJSON_TYPE = 'application/x-ndjson';
-const UPLOAD_LIMIT = '50mb';
+export const UPLOAD_LIMIT = '50mb';
 const CONVERT_KINDS: Record<string, ConvertKind> = {
   '.mid': 'midi',
   '.midi': 'midi',
@@ -82,12 +84,7 @@ export function createSheets(opts: {
     }
   }
 
-  /** Written beside meta.json and renamed over it, so a crash never leaves half a file. */
-  function writeMeta(id: string, meta: Sheet): void {
-    const temp = `${metaPath(id)}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(meta, null, 2));
-    fs.renameSync(temp, metaPath(id));
-  }
+  const writeMeta = (id: string, meta: Sheet) => writeJson(metaPath(id), meta);
 
   /** Drops what a failed or cancelled job left behind; a deleted sheet keeps nothing, not even its directory. */
   function dropLeftovers(id: string): void {
@@ -132,7 +129,7 @@ export function createSheets(opts: {
           if (!signal.aborted) writeMeta(id, { ...song, status: 'processing', progress });
         }),
       );
-      if (!signal.aborted) writeMeta(id, { ...song, status: 'ready' });
+      if (!signal.aborted) writeMeta(id, { ...song, status: 'ready', madeAt: new Date().toISOString() });
     } catch (err) {
       if (!signal.aborted) failSheet(id, song, err instanceof Error ? err.message : String(err));
     } finally {
@@ -158,6 +155,24 @@ export function createSheets(opts: {
       return;
     }
     next();
+  });
+
+  /** The ready sheets whose song still exists, newest first. */
+  router.get('/sheets', (_req, res) => {
+    const made = fs.readdirSync(sheetsDir).flatMap((songId) => {
+      const meta = readMeta(songId);
+      const song = songs.read(songId);
+      if (meta?.status !== 'ready' || !song) return [];
+      return {
+        songId,
+        title: song.title,
+        transpose: meta.transpose ?? 0,
+        key: song.keyOverride ?? song.detectedKey,
+        // a sheet made before madeAt was written is dated by its meta file
+        madeAt: meta.madeAt ?? fs.statSync(metaPath(songId)).mtime.toISOString(),
+      };
+    });
+    res.json(made.sort((a, b) => b.madeAt.localeCompare(a.madeAt)));
   });
 
   router.post('/sheets/:songId', (req, res) => {
