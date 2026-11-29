@@ -5,6 +5,10 @@ import express from 'express';
 import multer from 'multer';
 import { detectKey } from '../shared/key.ts';
 import type { Key, NotesFile, SongMeta, SongSource } from '../shared/types.ts';
+import { createGuard } from './guard.ts';
+import { createSheets } from './sheets.ts';
+import type { Convert, MakeScore } from './sheets.ts';
+import { NOTES_FILE, createSongStore } from './songs.ts';
 
 export type ProcessSong = (
   job: { id: string; dir: string; source: SongSource; uploadPath?: string },
@@ -20,9 +24,7 @@ export const MAX_SOURCE_BYTES = 500 * 1024 * 1024;
 const MAX_TRANSPOSE = 6;
 
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com']);
-const ID_PATTERN = /^[0-9a-f-]{36}$/;
 const UPLOAD_EXTENSION = /^\.[a-z0-9]{1,5}$/i;
-const PRIVATE_IPV4 = /^(?:127\.0\.0\.1|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|192\.168\.\d+\.\d+)$/;
 
 /** A link to one video: never a playlist, channel or bare host. */
 function isYoutubeUrl(value: unknown): value is string {
@@ -38,28 +40,6 @@ function isYoutubeUrl(value: unknown): value is string {
 /** The title a song carries until the pipeline finds a better one. */
 const placeholderTitle = (source: SongSource) => (source.kind === 'youtube' ? source.url : source.filename);
 
-/** This machine or the home network: localhost, loopback, a private IPv4 address or an mDNS name. */
-function isLocalHost(host: URL): boolean {
-  const { hostname } = host;
-  return hostname === 'localhost' || hostname === '[::1]' || hostname.endsWith('.local') || PRIVATE_IPV4.test(hostname);
-}
-
-/** Blocks DNS rebinding (a foreign name resolving here) and cross-site writes from a page on another origin. */
-const guardApi: express.RequestHandler = (req, res, next) => {
-  const { host, origin } = req.headers;
-  const hostUrl = host && URL.canParse(`http://${host}`) ? new URL(`http://${host}`) : undefined;
-  // host and port must both match; parsing the Host under the Origin's scheme drops that scheme's default port
-  const sameOrigin = (value: string) =>
-    URL.canParse(value) && URL.canParse(`${new URL(value).protocol}//${host}`) &&
-    new URL(value).host === new URL(`${new URL(value).protocol}//${host}`).host;
-  const crossOrigin = req.method !== 'GET' && origin !== undefined && !sameOrigin(origin);
-  if (!hostUrl || !isLocalHost(hostUrl) || crossOrigin) {
-    res.status(403).json({ error: 'forbidden host or origin' });
-    return;
-  }
-  next();
-};
-
 function isKey(value: unknown): value is Key {
   if (typeof value !== 'object' || value === null) return false;
   const { tonic, mode } = value as Record<string, unknown>;
@@ -69,63 +49,28 @@ function isKey(value: unknown): value is Key {
 export function createApp(opts: {
   dataDir: string;
   processSong: ProcessSong;
+  makeScore: MakeScore;
+  convert: Convert;
   webDist?: string;
   maxUploadBytes?: number;
+  /** origins other than this server's own whose pages may use the API */
+  allowedOrigins?: string[];
 }): express.Express {
-  const songsDir = path.join(opts.dataDir, 'songs');
-  fs.mkdirSync(songsDir, { recursive: true });
-
-  const songDir = (id: string) => path.join(songsDir, id);
-  const metaPath = (id: string) => path.join(songDir(id), 'meta.json');
-
-  /** A song whose meta.json is missing or damaged does not exist as far as the API is concerned. */
-  function readMeta(id: string): SongMeta | undefined {
-    if (!ID_PATTERN.test(id)) return undefined;
-    try {
-      const meta: SongMeta = JSON.parse(fs.readFileSync(metaPath(id), 'utf8'));
-      return meta?.id === id && typeof meta.createdAt === 'string' ? meta : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-
-  /** Written beside meta.json and renamed over it, so a crash never leaves half a file. */
-  function writeMeta(meta: SongMeta): void {
-    const temp = `${metaPath(meta.id)}.tmp`;
-    fs.writeFileSync(temp, JSON.stringify(meta, null, 2));
-    fs.renameSync(temp, metaPath(meta.id));
-  }
-
-  /** Read-modify-write in one synchronous step; a song deleted meanwhile stays deleted. */
-  function updateMeta(id: string, change: (meta: SongMeta) => void): SongMeta | undefined {
-    const meta = readMeta(id);
-    if (!meta) return undefined;
-    change(meta);
-    writeMeta(meta);
-    return meta;
-  }
-
-  function listMetas(): SongMeta[] {
-    return fs
-      .readdirSync(songsDir)
-      .map(readMeta)
-      .filter((meta) => meta !== undefined)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }
+  const songs = createSongStore(opts.dataDir);
 
   /** Marks the song as failed and drops whatever the job left behind, so no partial audio is served. */
   function failSong(id: string, error: string): void {
-    const failed = updateMeta(id, (m) => {
+    const failed = songs.update(id, (m) => {
       m.status = 'error';
       m.error = error;
     });
     if (!failed) return;
-    for (const name of fs.readdirSync(songDir(id))) {
-      if (name !== 'meta.json') fs.rmSync(path.join(songDir(id), name), { recursive: true, force: true });
+    for (const name of fs.readdirSync(songs.dir(id))) {
+      if (name !== 'meta.json') fs.rmSync(path.join(songs.dir(id), name), { recursive: true, force: true });
     }
   }
 
-  for (const meta of listMetas()) {
+  for (const meta of songs.list()) {
     if (meta.status !== 'ready' && meta.status !== 'error') failSong(meta.id, 'interrupted');
   }
 
@@ -134,19 +79,19 @@ export function createApp(opts: {
 
   async function runJob(job: Parameters<ProcessSong>[0], signal: AbortSignal): Promise<void> {
     try {
-      if (!readMeta(job.id)) return;
+      if (!songs.read(job.id)) return;
       const result = await opts.processSong(
         job,
         (status) => {
-          updateMeta(job.id, (m) => {
+          songs.update(job.id, (m) => {
             m.status = status;
           });
         },
         signal,
       );
-      if (!readMeta(job.id)) return;
-      fs.writeFileSync(path.join(job.dir, 'notes.json'), JSON.stringify(result.notes));
-      updateMeta(job.id, (m) => {
+      if (!songs.read(job.id)) return;
+      fs.writeFileSync(path.join(job.dir, NOTES_FILE), JSON.stringify(result.notes));
+      songs.update(job.id, (m) => {
         // a rename made while processing wins over the pipeline's title
         if (result.title && m.title === placeholderTitle(job.source)) m.title = result.title;
         m.duration = result.notes.duration;
@@ -158,7 +103,7 @@ export function createApp(opts: {
     } finally {
       inFlight.delete(job.id);
       // a deleted song's job may have written into its directory again
-      if (!readMeta(job.id)) fs.rmSync(job.dir, { recursive: true, force: true });
+      if (!songs.read(job.id)) songs.remove(job.id);
     }
   }
 
@@ -169,18 +114,23 @@ export function createApp(opts: {
   const uploadsDir = path.join(opts.dataDir, 'uploads');
   // anything still here was orphaned by a crash mid-upload
   fs.rmSync(uploadsDir, { recursive: true, force: true });
+  fs.mkdirSync(uploadsDir, { recursive: true });
   const upload = multer({
     dest: uploadsDir,
     defParamCharset: 'utf8',
     limits: { fileSize: opts.maxUploadBytes ?? MAX_SOURCE_BYTES, files: 1 },
   });
 
+  const sheets = createSheets({ dataDir: opts.dataDir, uploadsDir, songs, makeScore: opts.makeScore, convert: opts.convert });
+
   const app = express();
-  app.use('/api', guardApi);
-  app.use(express.json());
+  app.use('/api', createGuard(opts.allowedOrigins ?? []));
+  app.use('/api', sheets.router);
+  // the sheet routes read their bodies themselves
+  app.use('/api/songs', express.json());
 
   app.param('id', (req, res, next, id: string) => {
-    const meta = readMeta(id);
+    const meta = songs.read(id);
     if (!meta) {
       res.status(404).json({ error: 'song not found' });
       return;
@@ -201,7 +151,7 @@ export function createApp(opts: {
     }
 
     const id = randomUUID();
-    const dir = songDir(id);
+    const dir = songs.dir(id);
     fs.mkdirSync(dir);
     let uploadPath: string | undefined;
     if (req.file) {
@@ -218,7 +168,7 @@ export function createApp(opts: {
       status: 'queued',
       createdAt: new Date(lastCreated).toISOString(),
     };
-    writeMeta(meta);
+    songs.write(meta);
     const controller = new AbortController();
     inFlight.set(id, controller);
     queue = queue
@@ -228,7 +178,7 @@ export function createApp(opts: {
   });
 
   app.get('/api/songs', (_req, res) => {
-    res.json(listMetas());
+    res.json(songs.list());
   });
 
   app.get('/api/songs/:id', (_req, res) => {
@@ -240,11 +190,11 @@ export function createApp(opts: {
       res.status(409).json({ error: 'song is not ready' });
       return;
     }
-    res.sendFile('notes.json', { root: songDir(req.params.id) });
+    res.sendFile(NOTES_FILE, { root: songs.dir(req.params.id) });
   });
 
   app.get('/api/songs/:id/audio', (req, res) => {
-    const dir = songDir(req.params.id);
+    const dir = songs.dir(req.params.id);
     if (!fs.existsSync(path.join(dir, 'audio.m4a'))) {
       res.status(404).json({ error: 'audio not found' });
       return;
@@ -263,7 +213,7 @@ export function createApp(opts: {
       });
       return;
     }
-    const meta = updateMeta(req.params.id, (m) => {
+    const meta = songs.update(req.params.id, (m) => {
       if (title !== undefined) m.title = title;
       if (keyOverride === null) delete m.keyOverride;
       else if (keyOverride !== undefined) m.keyOverride = { tonic: keyOverride.tonic, mode: keyOverride.mode };
@@ -275,7 +225,8 @@ export function createApp(opts: {
 
   app.delete('/api/songs/:id', (req, res) => {
     inFlight.get(req.params.id)?.abort();
-    fs.rmSync(songDir(req.params.id), { recursive: true, force: true });
+    songs.remove(req.params.id);
+    sheets.remove(req.params.id);
     res.status(204).end();
   });
 

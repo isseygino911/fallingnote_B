@@ -1,45 +1,16 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import type { NotesFile } from '../shared/types.ts';
 import { MAX_SOURCE_BYTES } from './app.ts';
 import type { ProcessSong } from './app.ts';
+import { MINUTE, runProgram, runWorkerTool, runWorkerScript } from './worker.ts';
 
-const execFileAsync = promisify(execFile);
-const WORKER_DIR = path.resolve(import.meta.dirname, '../worker');
-const STDERR_TAIL = 1500;
-const MINUTE = 60_000;
 const DOWNLOAD_TIMEOUT = 15 * MINUTE;
 const CONVERT_TIMEOUT = 15 * MINUTE;
 const TRANSCRIBE_TIMEOUT = 60 * MINUTE;
 
-interface RunOptions {
-  /** kills the process when the song is deleted */
-  signal: AbortSignal;
-  /** ms after which a stuck process is killed, so it cannot hold the queue */
-  timeout: number;
-  label?: string;
-}
-
-/** Runs a command without a shell; on failure the error carries the end of its stderr. */
-async function run(command: string, args: string[], { signal, timeout, label = command }: RunOptions): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync(command, args, { maxBuffer: 64 * 1024 * 1024, signal, timeout });
-    return stdout;
-  } catch (err) {
-    const { stderr, message, killed } = err as Error & { stderr?: string; killed?: boolean };
-    if (killed && !signal.aborted) throw new Error(`${label} timed out after ${timeout / MINUTE} minutes`);
-    throw new Error(`${label} failed: ${(stderr || message).trim().slice(-STDERR_TAIL)}`);
-  }
-}
-
-const runInWorker = (args: string[], options: RunOptions) =>
-  run('uv', ['run', '--project', WORKER_DIR, ...args], { ...options, label: args[0] });
-
 async function downloadYoutube(url: string, dir: string, signal: AbortSignal): Promise<{ title: string; file: string }> {
-  const stdout = await runInWorker([
-    'yt-dlp',
+  const stdout = await runWorkerTool('yt-dlp', [
     '--no-playlist',
     '--playlist-items', '1',
     '--match-filters', '!is_live',
@@ -75,12 +46,12 @@ export const processSong: ProcessSong = async (job, setStatus, signal) => {
     if (!source) throw new Error('upload job without a file');
 
     setStatus('transcribing');
-    await run('ffmpeg', [
+    await runProgram('ffmpeg', 'ffmpeg', [
       '-loglevel', 'error', '-y', '-i', source,
       '-vn', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', path.join(job.dir, 'audio.m4a'),
       '-vn', '-ac', '1', '-ar', '44100', wav,
     ], { signal, timeout: CONVERT_TIMEOUT });
-    await runInWorker(['python', path.join(WORKER_DIR, 'transcribe.py'), wav, notesOut], { signal, timeout: TRANSCRIBE_TIMEOUT });
+    await runWorkerScript('transcribe.py', [wav, notesOut], { signal, timeout: TRANSCRIBE_TIMEOUT });
     const notes: NotesFile = JSON.parse(await fs.readFile(notesOut, 'utf8'));
     return { title, notes };
   } finally {
