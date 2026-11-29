@@ -16,15 +16,15 @@ MIDI file) into MusicXML, for the transpose page.
   - `sheets.ts` — score and conversion routes and their one-at-a-time queue
   - `uploads.ts` — the uploaded sheets kept for the Sheets page, and their routes
   - `guard.ts` — which hosts and origins may use the API
-  - `pipeline.ts` — a song: yt-dlp → ffmpeg → `transcribe.py`
+  - `pipeline.ts` — a song: yt-dlp → ffmpeg → `transcribe.py` → `make_score.py key`
   - `score.ts` — a song's score: `make_score.py`
   - `convert.ts` — an uploaded sheet → MusicXML (Audiveris, `make_score.py`)
   - `worker.ts` — runs programs and the Python worker
 - `test/` — `node:test` suites (fake pipelines, no Python)
 - `worker/` — Python 3.12 (uv): `transcribe.py` runs Transkun, `make_score.py`
-  makes scores (`score`, `midi`) and unzips `.mxl` files; `bench_player_score.py`
+  makes scores (`score`, `midi`), finds a performance's key (`key`) and unzips `.mxl` files; `bench_player_score.py`
   is the accuracy benchmark; `test_*.py` are its unit tests
-- `shared/` — note/song types and key detection; a copy also lives in the
+- `shared/` — note/song types, key naming and transposing; a copy also lives in the
   frontend repo at `src/shared/`, so change both together
 - `data/songs/<id>/` — `meta.json`, `notes.json`, `audio.m4a` (not committed)
 - `data/sheets/<id>/` — `meta.json`, `score.musicxml`, `timemap.json` (not committed)

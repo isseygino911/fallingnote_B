@@ -1,5 +1,6 @@
 """Tests for make_score.py: finish_score, cuts, piano_score's written values and tuplet groups, drop_chord_beams, and the command line."""
 import json
+import random
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,8 @@ SCRIPT = Path(__file__).with_name("make_score.py")
 KEY = "<key><fifths>-3</fifths></key>"
 TITLE = "Tom & Jerry <live> \"1\""
 SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+# Krumhansl-Kessler key profiles, from the tonic up
+KK_MAJOR = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
 
 
 def score_xml(key: str = KEY) -> str:
@@ -195,6 +198,82 @@ class ScoreCommandTest(unittest.TestCase):
             self.assertEqual(
                 written_pitches(Path(tmp) / "score.musicxml"), {note["p"] + 3 for note in self.notes_file["notes"]}
             )
+
+
+class SongKeyTest(unittest.TestCase):
+    C_SCALE = [60, 62, 64, 65, 67, 69, 71, 72]
+    C_TRIAD = [60, 64, 67]
+    A_HARMONIC_MINOR = [57, 59, 60, 62, 64, 65, 68, 69]
+    A_TRIAD = [57, 60, 64]
+    # a real song in C major: how many notes of each pitch class it plays, from C up (F natural about three times F sharp)
+    SONG_COUNTS = {60: 133, 62: 118, 64: 196, 65: 96, 66: 32, 67: 206, 69: 186, 71: 104}
+    SONG_NOTE = 0.25
+    # the held notes that make G and A the pitch classes of most duration
+    SONG_HELD = [(67, 6), (69, 4)]
+    SONG_HELD_LENGTH = 4.0
+
+    @staticmethod
+    def one_after_another(events: list[tuple[float, int]]) -> dict:
+        """The notes file of (length, MIDI pitch) events, each starting as the one before stops."""
+        notes, start = [], 0.0
+        for length, midi in events:
+            notes.append({"t": start, "d": length, "p": midi, "v": 0.6})
+            start += length
+        return {"version": 1, "duration": start, "notes": notes, "pedals": []}
+
+    @classmethod
+    def exercise(cls, scale: list[int], triad: list[int], shift: int = 0) -> dict:
+        """A scale of short notes, then the triad of its tonic held long."""
+        return cls.one_after_another([(0.5, midi + shift) for midi in scale] + [(4.0, midi + shift) for midi in triad])
+
+    @classmethod
+    def song(cls) -> dict:
+        events = [(cls.SONG_NOTE, midi) for midi, count in cls.SONG_COUNTS.items() for _ in range(count)]
+        events += [(cls.SONG_HELD_LENGTH, midi) for midi, count in cls.SONG_HELD for _ in range(count)]
+        random.Random(0).shuffle(events)
+        return cls.one_after_another(events)
+
+    @staticmethod
+    def profile_fit(notes_file: dict, tonic: int) -> float:
+        """How well a plain match of the seconds each pitch class sounds with the major profile on `tonic` fits."""
+        seconds = np.zeros(12)
+        for note in notes_file["notes"]:
+            seconds[note["p"] % 12] += note["d"]
+        return np.corrcoef(seconds, np.roll(KK_MAJOR, tonic))[0, 1]
+
+    def run_key(self, notes_file: dict) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            notes = Path(tmp) / "notes.json"
+            notes.write_text(json.dumps(notes_file))
+            result = run_script("key", notes)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def assert_key(self, notes_file: dict, tonic: int, mode: str) -> None:
+        self.assertEqual(json.loads(self.run_key(notes_file).stdout), {"tonic": tonic, "mode": mode})
+
+    def test_names_the_key_of_a_c_major_piece(self):
+        self.assert_key(self.exercise(self.C_SCALE, self.C_TRIAD), 0, "major")
+
+    def test_follows_a_piece_moved_up_six_semitones(self):
+        self.assert_key(self.exercise(self.C_SCALE, self.C_TRIAD, shift=6), 6, "major")
+
+    def test_names_the_key_of_an_a_minor_piece(self):
+        self.assert_key(self.exercise(self.A_HARMONIC_MINOR, self.A_TRIAD), 9, "minor")
+
+    def test_keeps_c_major_where_long_notes_on_g_would_make_a_plain_profile_match_say_g(self):
+        song = self.song()
+        self.assertGreater(self.profile_fit(song, 7), self.profile_fit(song, 0))
+        self.assert_key(song, 0, "major")
+
+    def test_names_c_major_for_a_performance_without_notes(self):
+        self.assert_key({"version": 1, "duration": 0, "notes": [], "pedals": []}, 0, "major")
+
+    def test_prints_one_line_of_json_with_the_tonic_and_the_mode_only(self):
+        stdout = self.run_key(self.exercise(self.C_SCALE, self.C_TRIAD)).stdout
+        self.assertEqual(len(stdout.splitlines()), 1)
+        self.assertTrue(stdout.endswith("\n"))
+        self.assertEqual(set(json.loads(stdout)), {"tonic", "mode"})
 
 
 class BadInputTest(unittest.TestCase):

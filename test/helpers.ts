@@ -102,7 +102,7 @@ export const BAD_IDS = [
   `..%2Fsheets%2F${randomUUID()}`,
 ];
 
-/** What the fake processSong returns: a pedalled F# major piece, so the detected key is not the empty-input default. */
+/** What the fake processSong returns: a pedalled F# major piece, with SAMPLE_KEY as its key. */
 export const SAMPLE_NOTES: NotesFile = {
   version: 1,
   duration: 30,
@@ -117,7 +117,7 @@ export const UNPEDALLED_NOTES: NotesFile = { ...SAMPLE_NOTES, pedals: [] };
 /** The tail of a fake job: writes audio.m4a like the real pipeline and returns the transcription. */
 export async function finishJob(job: Job, title?: string, notes: NotesFile = SAMPLE_NOTES): Promise<JobResult> {
   await writeFile(join(job.dir, 'audio.m4a'), AUDIO_BYTES);
-  return title === undefined ? { notes } : { title, notes };
+  return title === undefined ? { notes, key: SAMPLE_KEY } : { title, notes, key: SAMPLE_KEY };
 }
 
 export const instantProcessSong: ProcessSong = (job) => finishJob(job);

@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
-import { detectKey } from '../shared/key.ts';
 import type { Key, NotesFile, SongMeta, SongSource, SongStatus } from '../shared/types.ts';
 import { createGuard } from './guard.ts';
 import { createSheets } from './sheets.ts';
@@ -18,7 +17,7 @@ export type ProcessSong = (
   setStatus: (status: 'downloading' | 'transcribing', progress?: number) => void,
   /** aborted when the song is deleted while its job is in flight */
   signal: AbortSignal,
-) => Promise<{ title?: string; notes: NotesFile }>;
+) => Promise<{ title?: string; notes: NotesFile; key: Key }>;
 
 /** Largest source accepted, whether uploaded or downloaded. */
 export const MAX_SOURCE_BYTES = 500 * 1024 * 1024;
@@ -98,7 +97,7 @@ export function createApp(opts: {
         // a rename made while processing wins over the pipeline's title
         if (result.title && m.title === placeholderTitle(job.source)) m.title = result.title;
         m.duration = result.notes.duration;
-        m.detectedKey = detectKey(result.notes.notes);
+        m.detectedKey = result.key;
         m.status = 'ready';
         delete m.progress;
       });

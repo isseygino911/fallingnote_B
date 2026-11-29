@@ -20,12 +20,6 @@ export const C_MAJOR_PIECE: Note[] = melody([
   [60, 4], [64, 2], [67, 3],
 ]);
 
-/** A harmonic minor scale (G# leading tone) with long A, C and E. */
-export const A_MINOR_PIECE: Note[] = melody([
-  [57, 0.5], [59, 0.5], [60, 0.5], [62, 0.5], [64, 0.5], [65, 0.5], [68, 0.5],
-  [57, 4], [60, 2.5], [64, 3],
-]);
-
 /** Three presses of the sustain pedal, sorted by `t`, with fractional times. */
 export const SAMPLE_PEDALS: Pedal[] = [
   { t: 0.25, d: 3.125 },

@@ -4,6 +4,8 @@ Usage:
   make_score.py score <notes.json> <out_dir> --title T [--transpose SEMITONES]
       a two-staff piano score of a performance, with beat tracking and music21; writes <out_dir>/score.musicxml and
       <out_dir>/timemap.json
+  make_score.py key <notes.json>
+      the key of a performance, the one its score opens in, as JSON {"tonic": 0-11, "mode": "major" or "minor"}
   make_score.py midi <in.mid> <out.musicxml>
       a two-staff piano score of a MIDI file with music21, with an empty title and no time map
   make_score.py mxl <in.mxl> <out.musicxml>
@@ -788,6 +790,12 @@ def key_fits(notes: list[Note]) -> dict[int, tuple[float, key.Key]]:
     return fits
 
 
+def piece_key(notes: list[Note]) -> key.Key:
+    """The key that fits all the notes best: a sheet opens in it, and the player names its song by it."""
+    _, best = max(key_fits(notes).values(), key=lambda way: way[0])
+    return best
+
+
 def local_keys(notes: list[Note], sign: meter.TimeSignature) -> list[tuple[Fraction, key.Key]]:
     """The keys of notes in bars of one time signature, each with the bar line it starts at.
 
@@ -812,7 +820,7 @@ def local_keys(notes: list[Note], sign: meter.TimeSignature) -> list[tuple[Fract
         scale = {degree.pitchClass for degree in signature.pitches}
         return sum(midi % 12 in scale for _, _, midi in window(first, KEY_BARS))
 
-    _, current = max(key_fits(notes).values(), key=lambda way: way[0])
+    current = piece_key(notes)
     keys = {Fraction(0): current}
     windows = starts[-1] // bar + 1 - KEY_BARS + 1
     first = 0
@@ -988,6 +996,17 @@ def make_score(args: argparse.Namespace) -> None:
     print("PROGRESS 1", flush=True)
 
 
+def song_key(args: argparse.Namespace) -> None:
+    """Prints the key of a performance as a song's key: {"tonic": its pitch class, "mode": "major" or "minor"}.
+
+    Seconds stand in for quarters, as only how long each pitch sounds next to the others counts. A performance with no
+    notes is in C major.
+    """
+    notes = [(n["t"], n["d"], n["p"]) for n in json.loads(args.notes.read_text())["notes"]]
+    found = piece_key(notes) if notes else key.Key("C")
+    print(json.dumps({"tonic": found.tonic.pitchClass, "mode": found.mode}), flush=True)
+
+
 def drop_chord_beams(root: ET.Element) -> None:
     """Keeps beams on a chord's first note only. Audiveris repeats them on the other notes, and Verovio then drops notes."""
     for note in root.iter("note"):
@@ -1014,7 +1033,10 @@ def main() -> None:
     score.add_argument("--title", required=True)
     score.add_argument("--transpose", type=int, default=0)
     score.set_defaults(run=make_score)
-    midi = commands.add_parser("midi")
+    song = commands.add_parser("key")
+    song.add_argument("notes", type=Path)
+    song.set_defaults(run=song_key)
+    midi =commands.add_parser("midi")
     midi.add_argument("midi", type=Path)
     midi.add_argument("out", type=Path)
     midi.set_defaults(run=midi_score)

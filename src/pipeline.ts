@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { NotesFile } from '../shared/types.ts';
+import type { Key, NotesFile } from '../shared/types.ts';
 import { MAX_SOURCE_BYTES } from './app.ts';
 import type { ProcessSong } from './app.ts';
 import { MINUTE, progressLines, runProgram, runWorkerTool, runWorkerScript } from './worker.ts';
@@ -8,6 +8,7 @@ import { MINUTE, progressLines, runProgram, runWorkerTool, runWorkerScript } fro
 const DOWNLOAD_TIMEOUT = 15 * MINUTE;
 const CONVERT_TIMEOUT = 15 * MINUTE;
 const TRANSCRIBE_TIMEOUT = 60 * MINUTE;
+const KEY_TIMEOUT = 5 * MINUTE;
 
 /** The shares of a song's job: the download ends at the first, ffmpeg at the second, and Transkun at the third. */
 const DOWNLOADED = 0.1;
@@ -79,7 +80,9 @@ export const processSong: ProcessSong = async (job, setStatus, signal) => {
       onLine: progressLines((progress) => setStatus('transcribing', CONVERTED + progress * (TRANSCRIBED - CONVERTED))),
     });
     const notes: NotesFile = JSON.parse(await fs.readFile(notesOut, 'utf8'));
-    return { title, notes };
+    // the key a sheet of the song opens in, so the player and the sheet name it alike
+    const key: Key = JSON.parse(await runWorkerScript('make_score.py', ['key', notesOut], { signal, timeout: KEY_TIMEOUT }));
+    return { title, notes, key };
   } finally {
     await Promise.all([wav, notesOut, source].map((file) => file && fs.rm(file, { force: true })));
   }

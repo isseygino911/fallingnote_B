@@ -200,7 +200,7 @@ test('deleting an in-flight or queued song returns 204 and its job result is dis
   const { url } = await servers.start(dataDir, async (job) => {
     started.push(job.id);
     await gate.opened;
-    return { title: 'Came back', notes: SAMPLE_NOTES };
+    return { title: 'Came back', notes: SAMPLE_NOTES, key: SAMPLE_KEY };
   });
 
   const { body: inFlight } = await postUrl(url, 'https://youtu.be/in-flight');

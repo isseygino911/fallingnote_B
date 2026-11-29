@@ -1,36 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { detectKey, keyName, noteName, pitchClassName, transposeKey } from '../shared/key.ts';
-import { A_MINOR_PIECE, C_MAJOR_PIECE, shiftPitches } from './fixtures.ts';
+import { keyName, noteName, pitchClassName, transposeKey } from '../shared/key.ts';
 
 const PITCH_CLASS_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
-
-test('detectKey finds C major in a C major scale with the tonic triad emphasised', () => {
-  assert.deepEqual(detectKey(C_MAJOR_PIECE), { tonic: 0, mode: 'major' });
-});
-
-test('detectKey finds A minor in a harmonic-minor piece with long A, C and E', () => {
-  assert.deepEqual(detectKey(A_MINOR_PIECE), { tonic: 9, mode: 'minor' });
-});
-
-test('detectKey finds F# major when the C major material is shifted up 6 semitones', () => {
-  assert.deepEqual(detectKey(shiftPitches(C_MAJOR_PIECE, 6)), { tonic: 6, mode: 'major' });
-});
-
-test('detectKey ignores the octave a pitch class is played in', () => {
-  assert.deepEqual(detectKey(shiftPitches(A_MINOR_PIECE, -24)), { tonic: 9, mode: 'minor' });
-});
-
-test('detectKey weights pitch classes by duration, not note count', () => {
-  const manyShortCMajorNotes = C_MAJOR_PIECE.map((note) => ({ ...note, d: 0.01 }));
-  const fewLongAMinorNotes = A_MINOR_PIECE.map((note) => ({ ...note, d: note.d * 10 }));
-  const notes = [...manyShortCMajorNotes, ...manyShortCMajorNotes, ...fewLongAMinorNotes];
-  assert.deepEqual(detectKey(notes), { tonic: 9, mode: 'minor' });
-});
-
-test('detectKey returns C major for empty input', () => {
-  assert.deepEqual(detectKey([]), { tonic: 0, mode: 'major' });
-});
 
 test('transposeKey moves the tonic and keeps the mode', () => {
   assert.deepEqual(transposeKey({ tonic: 0, mode: 'major' }, 2), { tonic: 2, mode: 'major' });
