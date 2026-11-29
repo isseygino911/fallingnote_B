@@ -24,7 +24,7 @@ import {
 } from './helpers.ts';
 import type { MakeScore } from './helpers.ts';
 
-const FAILURE_MESSAGE = 'DuET exited with code 1';
+const FAILURE_MESSAGE = 'make_score.py exited with code 1';
 const REMADE_XML = '<?xml version="1.0" encoding="UTF-8"?>\n<score-partwise version="4.0"><part id="remade"/></score-partwise>\n';
 
 const servers = useTestServers();

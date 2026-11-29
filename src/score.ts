@@ -3,10 +3,10 @@ import { MINUTE, progressLines, runWorkerScript } from './worker.ts';
 
 /** make_score.py's exit code for a file it cannot read, which is the user's problem, not ours. */
 const BAD_INPUT_EXIT = 2;
-/** Half a minute is typical; the first run also downloads DuET's weights. */
-const TIMEOUT = 30 * MINUTE;
+/** Measured: 2 s for three minutes of playing, 11 s for five busy ones, about a minute for twenty; the longest performance make_score.py takes, about half an hour, needs two minutes. */
+const TIMEOUT = 5 * MINUTE;
 
-/** Runs make_score.py, reporting the progress its `score` and `midi` commands print; an unreadable input is a 422. */
+/** Runs make_score.py, reporting the progress its `score` command prints; an unreadable input is a 422. */
 export async function runMakeScore(args: string[], signal: AbortSignal, onProgress?: (progress: number) => void): Promise<void> {
   await runWorkerScript('make_score.py', args, {
     signal,

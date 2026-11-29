@@ -1,5 +1,8 @@
 # Sheet music (五线谱) — separate app
 
+> Superseded for scores: DuET was removed on 2026-11-29. Player sheets and `.mid` uploads now use
+> rule-based beat tracking and music21 — see docs/plans/player-sheets-music21.md.
+
 Build plan for `sheet-backend/` and `sheet-frontend/`, two new repos next to
 the existing `backend/` and `frontend/`. The existing `backend/` is not
 changed. The existing `frontend/` gets one button.

@@ -1,5 +1,8 @@
 # Transpose an uploaded sheet → PDF
 
+> Superseded for scores: DuET was removed on 2026-11-29. Player sheets and `.mid` uploads now use
+> rule-based beat tracking and music21 — see docs/plans/player-sheets-music21.md.
+
 Build plan for a new page in the sheet app: upload a sheet, change its key,
 download a PDF. No audio, nothing stored. Read `sheet-music.md` first for the
 app's conventions; they all still hold (stack, no new dependencies without

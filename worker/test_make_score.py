@@ -1,145 +1,147 @@
-"""Unit tests for the parts of make_score.py that do not need DuET to run."""
-import contextlib
-import io
+"""Tests for make_score.py: finish_score, cuts, piano_score's written values and tuplet groups, drop_chord_beams, and the command line."""
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from fractions import Fraction
 from pathlib import Path
 
-import mido
 import numpy as np
-from duet.config import CORE_SECONDS
+from music21 import meter
 
-from make_score import count_windows, drop_chord_beams, finish_score, report_windows, timemap, write_midi
+from make_score import BAD_INPUT_EXIT, cuts, drop_chord_beams, finish_score, piano_score
+from test_player_score import badly_marked, four_four_events, odd_values, performance, tuplet_marks
 
-PEDAL = "<direction><direction-type><pedal type=\"start\"/></direction-type></direction>"
-WORDS = "<direction><direction-type><words>dolce</words></direction-type></direction>"
+SCRIPT = Path(__file__).with_name("make_score.py")
 KEY = "<key><fifths>-3</fifths></key>"
+TITLE = "Tom & Jerry <live> \"1\""
+SEMITONES = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 
 
 def score_xml(key: str = KEY) -> str:
     return (
         "<score-partwise><work><work-title>performance</work-title></work><part id=\"P1\">"
-        f"<measure number=\"1\"><attributes><divisions>4</divisions>{key}</attributes>{PEDAL}{WORDS}</measure>"
-        f"<measure number=\"2\">{PEDAL}</measure>"
+        f"<measure number=\"1\"><attributes><divisions>4</divisions>{key}</attributes></measure>"
         "</part></score-partwise>"
     )
 
 
-class TimemapTest(unittest.TestCase):
-    def test_takes_the_median_onset_of_each_score_position(self):
-        quarters = [0, 0, 0, 1, 2.5]
-        onsets = [0.5, 0.52, 0.9, 1.25, 2]
-        self.assertEqual(timemap(quarters, onsets, [False] * 5), [[0, 0.52], [1, 1.25], [2.5, 2.0]])
-
-    def test_sorts_by_score_position(self):
-        self.assertEqual(timemap([2, 0, 1], [3, 1, 2], [False] * 3), [[0, 1.0], [1, 2.0], [2, 3.0]])
-
-    def test_an_early_outlier_costs_only_itself(self):
-        quarters = [0, 1, 2, 3, 4]
-        onsets = [1, 90, 2, 3, 4]
-        self.assertEqual(timemap(quarters, onsets, [False] * 5), [[0, 1.0], [2, 2.0], [3, 3.0], [4, 4.0]])
-
-    def test_keeps_one_of_two_anchors_with_the_same_seconds(self):
-        self.assertEqual([seconds for _, seconds in timemap([0, 1, 2], [1, 1, 2], [False] * 3)], [1.0, 2.0])
-
-    def test_skips_grace_notes(self):
-        quarters = [0, 1, 1, 2]
-        onsets = [1, 1.8, 2, 3]
-        self.assertEqual(timemap(quarters, onsets, [False, True, False, False]), [[0, 1.0], [1, 2.0], [2, 3.0]])
-
-    def test_fails_with_fewer_than_two_anchors(self):
-        for quarters, onsets, is_grace in (
-            ([], [], []),
-            ([0, 0], [1, 1.1], [False, False]),
-            ([0, 1], [2, 1], [False, False]),
-            ([0, 1], [1, 2], [False, True]),
-        ):
-            with self.subTest(quarters=quarters, onsets=onsets), self.assertRaises(SystemExit) as failure:
-                timemap(quarters, onsets, is_grace)
-            self.assertIn("time anchors", failure.exception.code)
+def run_script(*args: str | Path) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), *map(str, args)], capture_output=True, text=True)
 
 
-class CountWindowsTest(unittest.TestCase):
-    def test_counts_one_window_for_notes_within_the_first(self):
-        self.assertEqual(count_windows(np.array([0.0, CORE_SECONDS / 2])), 1)
-
-    def test_a_note_on_a_boundary_starts_the_next_window(self):
-        self.assertEqual(count_windows(np.array([0.0, CORE_SECONDS])), 2)
-
-    def test_skips_windows_no_note_starts_in(self):
-        self.assertEqual(count_windows(np.array([0.0, 0.5, CORE_SECONDS * 3.5, CORE_SECONDS * 6.25])), 3)
+def run_score(notes_file: dict, out_dir: Path, *options: str) -> subprocess.CompletedProcess:
+    notes = out_dir / "notes.json"
+    notes.write_text(json.dumps(notes_file))
+    return run_script("score", notes, out_dir, "--title", TITLE, *options)
 
 
-class ReportWindowsTest(unittest.TestCase):
-    def report(self, lines: list[str], total: int) -> list[str]:
-        printed = io.StringIO()
-        with contextlib.redirect_stdout(printed):
-            report_windows(lines, lambda: total)
-        return printed.getvalue().splitlines()
-
-    def test_prints_the_share_of_windows_done_after_each(self):
-        lines = ['{"index": 0, "new_notes": 12}\n', '{"index": 2, "new_notes": 3}\n', '{"index": 3, "new_notes": 7}\n']
-        self.assertEqual(self.report(lines, 4), ["PROGRESS 0.25", "PROGRESS 0.5", "PROGRESS 0.75"])
-
-    def test_ignores_lines_that_are_not_windows(self):
-        lines = ["Fetching 4 files\n", '{"index": 0}\n', "Saved 12 note predictions to out\n"]
-        self.assertEqual(self.report(lines, 1), ["PROGRESS 1.0"])
-
-    def test_does_not_count_the_windows_before_duet_shows_one(self):
-        def total() -> int:
-            raise AssertionError("counted the windows of a file DuET did not read")
-
-        report_windows(["DuET is loading\n"], total)
-
-
-class WriteMidiTest(unittest.TestCase):
-    def messages(self, notes: list[dict], transpose: int = 0) -> list[mido.Message]:
-        with tempfile.TemporaryDirectory() as tmp:
-            midi = Path(tmp) / "performance.mid"
-            write_midi({"notes": notes, "pedals": []}, midi, transpose)
-            return [m for m in mido.MidiFile(midi).tracks[0] if m.type in ("note_on", "note_off")]
-
-    def test_a_note_too_short_for_a_tick_still_ends_after_it_starts(self):
-        on, off = self.messages([{"t": 1, "d": 0.0001, "p": 60, "v": 0.8}])
-        self.assertEqual((on.type, on.time), ("note_on", 960))
-        self.assertEqual((off.type, off.time), ("note_off", 1))
-
-    def test_shifts_every_note_by_the_transpose(self):
-        on, off = self.messages([{"t": 1, "d": 0.5, "p": 60, "v": 0.8}], transpose=-5)
-        self.assertEqual((on.note, off.note), (55, 55))
-
-    def test_a_note_keeps_its_length(self):
-        on, off = self.messages([{"t": 1, "d": 0.5, "p": 60, "v": 0.8}])
-        self.assertEqual((on.type, on.time), ("note_on", 960))
-        self.assertEqual((off.type, off.time), ("note_off", 480))
+def written_pitches(musicxml: Path) -> set[int]:
+    """The MIDI pitches of the notes in a MusicXML file."""
+    return {
+        12 * (int(p.findtext("octave")) + 1) + SEMITONES[p.findtext("step")] + int(float(p.findtext("alter", "0")))
+        for p in ET.parse(musicxml).getroot().iter("pitch")
+    }
 
 
 class FinishScoreTest(unittest.TestCase):
     def finish(self, xml: str, title: str) -> str:
         with tempfile.TemporaryDirectory() as tmp:
-            source = Path(tmp) / "duet.musicxml"
+            source = Path(tmp) / "source.musicxml"
             out = Path(tmp) / "score.musicxml"
             source.write_text(xml)
             finish_score(source, out, title)
             return out.read_text()
 
     def test_sets_and_escapes_the_title(self):
-        title = "Tom & Jerry <live> \"1\""
-        finished = self.finish(score_xml(), title)
+        finished = self.finish(score_xml(), TITLE)
         self.assertIn("Tom &amp; Jerry &lt;live&gt;", finished)
-        self.assertEqual(ET.fromstring(finished).findtext("work/work-title"), title)
-
-    def test_removes_pedal_directions_and_keeps_the_others(self):
-        root = ET.fromstring(self.finish(score_xml(), "Title"))
-        self.assertEqual(root.findall(".//pedal"), [])
-        self.assertEqual([d.findtext("direction-type/words") for d in root.iter("direction")], ["dolce"])
-        self.assertEqual(root.findtext("part/measure/attributes/key/fifths"), "-3")
+        self.assertEqual(ET.fromstring(finished).findtext("work/work-title"), TITLE)
 
     def test_fails_when_the_first_measure_has_no_key(self):
         with self.assertRaises(SystemExit) as failure:
             self.finish(score_xml(key=""), "Title")
         self.assertIn("key signature", failure.exception.code)
+
+
+class CutsTest(unittest.TestCase):
+    def assert_cuts(self, start: str, end: str, *expected: str) -> None:
+        self.assertEqual(cuts(Fraction(start), Fraction(end)), [Fraction(cut) for cut in expected])
+
+    def test_leaves_what_starts_and_ends_on_halves_of_a_quarter(self):
+        self.assert_cuts("0", "5/4")
+        self.assert_cuts("3/8", "7/2")
+
+    def test_leaves_one_or_two_parts_of_a_triplet(self):
+        self.assert_cuts("0", "1/3")
+        self.assert_cuts("1/3", "1")
+        self.assert_cuts("1/2", "2/3")
+        self.assert_cuts("7/6", "3/2")
+
+    def test_leaves_the_parts_of_a_run_in_fives(self):
+        self.assert_cuts("4/5", "8/5")
+
+    def test_cuts_between_a_triplet_and_a_sixteenth_at_the_half_beat(self):
+        self.assert_cuts("1/3", "3/4", "1/2")
+        self.assert_cuts("1/4", "2/3", "1/2")
+        self.assert_cuts("0", "5/6", "1/2")
+
+    def test_cuts_a_triplet_value_that_crosses_a_beat_at_the_beat(self):
+        self.assert_cuts("2/3", "4/3", "1")
+        self.assert_cuts("0", "4/3", "1")
+
+    def test_cuts_at_the_strongest_points_first(self):
+        self.assert_cuts("1/3", "23/6", "1", "2", "3", "7/2")
+
+
+class WrittenValueTest(unittest.TestCase):
+    """Verovio plays a tuplet that is not a plain marked triplet at another length than written."""
+
+    # (offset, length, MIDI pitch): between triplet points and sixteenths, over a beat and over the bar line
+    TREBLE = [
+        (Fraction(0), Fraction(5, 6), 72),
+        (Fraction(1, 3), Fraction(5, 12), 76),
+        (Fraction(1), Fraction(1, 3), 79),
+        (Fraction(4, 3), Fraction(1, 3), 79),
+        (Fraction(5, 3), Fraction(1, 3), 79),
+        (Fraction(4, 3), Fraction(1, 3), 71),
+        (Fraction(9, 4), Fraction(1, 4), 71),
+        (Fraction(8, 3), Fraction(5, 3), 74),
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.score = piano_score(cls.TREBLE, [(Fraction(0), Fraction(4), 48)], [], [(Fraction(0), meter.TimeSignature("4/4"))])
+
+    def test_writes_every_note_and_rest_as_a_plain_value_or_a_triplet_value(self):
+        self.assertEqual(odd_values(self.score), [])
+
+    def test_marks_where_every_tuplet_starts_and_stops(self):
+        self.assertEqual(badly_marked(self.score), [])
+
+    def test_keeps_every_note_where_it_starts_and_as_long_in_all_its_tied_pieces(self):
+        treble = self.score.parts[0].flatten()
+        pieces = [(Fraction(treble.elementOffset(note)), Fraction(note.quarterLength), note.tie, pitch.midi) for note in treble.notes for pitch in note.pitches]
+        starts = {(offset, midi) for offset, _, tie, midi in pieces if tie is None or tie.type == "start"}
+        self.assertEqual(starts, {(offset, midi) for offset, _, midi in self.TREBLE})
+        for sounding in {midi for *_, midi in self.TREBLE}:
+            with self.subTest(pitch=sounding):
+                self.assertEqual(
+                    sum(length for _, length, _, midi in pieces if midi == sounding),
+                    sum(length for _, length, midi in self.TREBLE if midi == sounding),
+                )
+
+
+class TupletGroupTest(unittest.TestCase):
+    def test_stops_a_group_of_triplets_at_the_beat_as_the_beam_does(self):
+        # triplet eighths from the half of the second beat: Verovio plays the eighth after a group that runs on to it as a triplet
+        off_beat = [(Fraction(3, 2) + Fraction(third, 3), Fraction(1, 3), 76 + third) for third in range(3)]
+        after = [(Fraction(5, 2), Fraction(1, 2), 79), (Fraction(3), Fraction(1), 81)]
+        score = piano_score(off_beat + after, [(Fraction(0), Fraction(4), 48)], [], [(Fraction(0), meter.TimeSignature("4/4"))])
+        # a rest; a triplet eighth and a sixteenth up to the beat; the sixteenth it is tied to and a triplet eighth; the rest
+        self.assertEqual(tuplet_marks(score)[0], ".<><>..")
 
 
 class DropChordBeamsTest(unittest.TestCase):
@@ -153,3 +155,67 @@ class DropChordBeamsTest(unittest.TestCase):
         )
         drop_chord_beams(root)
         self.assertEqual([[b.text for b in n.findall("beam")] for n in root.iter("note")], [["begin"], [], ["end"]])
+
+
+class ScoreCommandTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.out_dir = Path(tmp.name)
+        cls.notes_file = performance(four_four_events())
+        cls.result = run_score(cls.notes_file, cls.out_dir)
+
+    def test_succeeds(self):
+        self.assertEqual(self.result.returncode, 0, self.result.stderr)
+
+    def test_writes_a_score_titled_with_the_title_option(self):
+        root = ET.parse(self.out_dir / "score.musicxml").getroot()
+        self.assertEqual(root.findtext("work/work-title"), TITLE)
+
+    def test_writes_a_score_of_one_piano_part_with_two_staves(self):
+        root = ET.parse(self.out_dir / "score.musicxml").getroot()
+        self.assertEqual(root.findtext("part/measure/attributes/staves"), "2")
+
+    def test_writes_every_pitch_of_the_performance(self):
+        self.assertEqual(written_pitches(self.out_dir / "score.musicxml"), {note["p"] for note in self.notes_file["notes"]})
+
+    def test_writes_a_time_map_of_quarters_and_seconds_that_strictly_increase(self):
+        anchors = json.loads((self.out_dir / "timemap.json").read_text())
+        self.assertGreaterEqual(len(anchors), 2)
+        self.assertTrue(all(len(anchor) == 2 for anchor in anchors))
+        quarters, seconds = zip(*anchors)
+        self.assertTrue((np.diff(quarters) > 0).all())
+        self.assertTrue((np.diff(seconds) > 0).all())
+
+    def test_shifts_every_pitch_by_the_transpose_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run_score(self.notes_file, Path(tmp), "--transpose", "3")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                written_pitches(Path(tmp) / "score.musicxml"), {note["p"] + 3 for note in self.notes_file["notes"]}
+            )
+
+
+class BadInputTest(unittest.TestCase):
+    def assert_bad_input(self, result: subprocess.CompletedProcess) -> None:
+        self.assertEqual(result.returncode, BAD_INPUT_EXIT, result.stderr)
+        self.assertTrue(result.stderr.strip())
+
+    def test_score_rejects_a_performance_without_notes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_bad_input(run_score({"version": 1, "duration": 0, "notes": [], "pedals": []}, Path(tmp)))
+
+    def test_score_rejects_a_performance_the_transpose_moves_off_the_piano(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assert_bad_input(run_score(performance([(0, 1, 100, 0.6), (1, 1, 101, 0.6)]), Path(tmp), "--transpose", "20"))
+
+    def test_mxl_rejects_a_file_that_is_not_a_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "score.mxl"
+            source.write_text("not a zip")
+            self.assert_bad_input(run_script("mxl", source, Path(tmp) / "out.musicxml"))
+
+
+if __name__ == "__main__":
+    unittest.main()

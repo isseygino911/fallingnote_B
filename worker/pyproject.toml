@@ -1,7 +1,7 @@
 [project]
 name = "falling-note-worker"
 version = "0.1.0"
-description = "Python worker for the falling-note app: piano transcription (Transkun), yt-dlp and scores (DuET)"
+description = "Python worker for the falling-note app: piano transcription (Transkun), yt-dlp and scores (music21)"
 requires-python = "==3.12.*"
 dependencies = [
     "transkun",
@@ -9,10 +9,9 @@ dependencies = [
     # transkun imports pkg_resources, which setuptools 81 removed
     "setuptools<81",
     "yt-dlp[default]",
-    # not on PyPI; its weights are CC BY-NC 4.0 (non-commercial)
-    "duet-score @ git+https://github.com/wei-zeng98/DuET@ba5a21466fba4c70c60e851cff65ae47c96de963",
     "mido",
     "numpy",
+    "music21>=10.5.2",
 ]
 
 [tool.uv]
