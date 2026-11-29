@@ -1,9 +1,12 @@
 // Tests for POST /api/convert in docs/plans/transpose-sheet.md, with a fake `convert` injected into
 // createApp (no Java or Python runs). Details pinned here where the plan leaves them open:
 //
-// - `convert(kind, input, signal)` is handed the upload's absolute path `<dataDir>/uploads/<uuid><ext>`, where
-//   `<ext>` is the extension of `name` (compared case-insensitively here), and the file already holds the
+// - `convert(kind, input, signal, onProgress)` is handed the upload's absolute path `<dataDir>/uploads/<uuid><ext>`,
+//   where `<ext>` is the extension of `name` (compared case-insensitively here), and the file already holds the
 //   request body when convert is called.
+// - A bad name or an empty body is answered with a plain JSON error before anything streams. Once the conversion
+//   has started the answer is 200 `application/x-ndjson`: `{"progress": n}` lines, then one final line,
+//   `{"musicXml": "..."}` or `{"error": "...", "status": 422 | 500}`.
 // - An error with a `status` other than 422 (say 404) is still a 500.
 // - 413 is only checked for its status; the error body is whatever the framework sends.
 // - The upload file is gone shortly after the response (the test polls), not necessarily before it.
@@ -15,7 +18,7 @@ import { request as httpRequest } from 'node:http';
 import { extname, join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { MUSICXML_TYPE, assertError, getSheet, postSheet, until, useTestServers, waitForSheet } from './helpers.ts';
+import { assertError, getSheet, postSheet, until, useTestServers, waitForSheet } from './helpers.ts';
 import type { Convert, MakeScore } from './helpers.ts';
 
 const servers = useTestServers();
@@ -60,6 +63,15 @@ function postConvert(url: string, name: string | undefined, body: Uint8Array = B
 async function errorOf(res: Response): Promise<{ status: number; body: any }> {
   return { status: res.status, body: await res.json() };
 }
+
+/** The lines of an NDJSON answer, parsed. */
+async function ndjsonOf(res: Response): Promise<any[]> {
+  const text = await res.text();
+  assert.equal(text.endsWith('\n'), true, 'every NDJSON line ends with a newline');
+  return text.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line));
+}
+
+const mediaType = (res: Response) => res.headers.get('content-type')?.split(';')[0].trim();
 
 const uploadsEmpty = async (uploads: string) => (await readdir(uploads).catch(() => [])).length === 0;
 
@@ -129,10 +141,12 @@ for (const name of ['notes.txt', 'score.musicxml', 'score.xml', 'noextension', '
     const { calls, convert } = recordingConvert();
     const { url, uploads } = await startConverting(convert);
 
-    const res = await errorOf(await postConvert(url, name));
+    const res = await postConvert(url, name);
 
-    assertError(res, 400);
-    assert.equal(res.body.error, 'unsupported file type');
+    assert.equal(mediaType(res), 'application/json');
+    const answer = await errorOf(res);
+    assertError(answer, 400);
+    assert.equal(answer.body.error, 'unsupported file type');
     assert.equal(calls.length, 0);
     await untilUploadsEmpty(uploads);
   });
@@ -142,10 +156,12 @@ test('POST /api/convert with an empty body is 400 empty file and converts nothin
   const { calls, convert } = recordingConvert();
   const { url, uploads } = await startConverting(convert);
 
-  const res = await errorOf(await postConvert(url, 'song.pdf', new Uint8Array()));
+  const res = await postConvert(url, 'song.pdf', new Uint8Array());
 
-  assertError(res, 400);
-  assert.equal(res.body.error, 'empty file');
+  assert.equal(mediaType(res), 'application/json');
+  const answer = await errorOf(res);
+  assertError(answer, 400);
+  assert.equal(answer.body.error, 'empty file');
   assert.equal(calls.length, 0);
   await untilUploadsEmpty(uploads);
 });
@@ -163,44 +179,83 @@ test('POST /api/convert with a body over 50 MB is 413 and converts nothing', asy
 
 // The answer
 
-test('POST /api/convert answers 200 with the MusicXML text as application/vnd.recordare.musicxml+xml', async () => {
+test('POST /api/convert answers 200 as application/x-ndjson with the MusicXML as its one final line', async () => {
   const { convert } = recordingConvert();
   const { url } = await startConverting(convert);
 
   const res = await postConvert(url, 'song.mxl');
 
   assert.equal(res.status, 200);
-  assert.equal(res.headers.get('content-type')?.split(';')[0].trim(), MUSICXML_TYPE);
-  assert.equal(await res.text(), MUSICXML_RESULT);
+  assert.equal(mediaType(res), 'application/x-ndjson');
+  assert.deepEqual(await ndjsonOf(res), [{ musicXml: MUSICXML_RESULT }]);
 });
 
-test('POST /api/convert answers 422 with the message when convert rejects with a status 422 error', async () => {
+test('POST /api/convert streams each progress fraction convert reports before the MusicXML', async () => {
+  const { url } = await startConverting(async (_kind, _input, _signal, onProgress) => {
+    onProgress(0.25);
+    onProgress(0.5);
+    onProgress(1);
+    return MUSICXML_RESULT;
+  });
+
+  const lines = await ndjsonOf(await postConvert(url, 'song.pdf'));
+
+  assert.deepEqual(lines, [{ progress: 0.25 }, { progress: 0.5 }, { progress: 1 }, { musicXml: MUSICXML_RESULT }]);
+});
+
+test('POST /api/convert sends a progress line while convert is still running', async () => {
+  const gate = servers.latch();
+  const { url } = await startConverting(async (_kind, _input, _signal, onProgress) => {
+    onProgress(0.4);
+    await gate.opened;
+    return MUSICXML_RESULT;
+  });
+
+  const res = await postConvert(url, 'song.mid');
+  const reader = res.body!.getReader();
+  const first = await reader.read();
+
+  assert.equal(res.status, 200);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(first.value)), { progress: 0.4 });
+  gate.open();
+  await reader.cancel();
+});
+
+test('POST /api/convert ends the stream with a 422 error line when convert rejects with a status 422 error', async () => {
   const { convert } = recordingConvert(async () => {
     throw Object.assign(new Error('no music was recognised'), { status: 422 });
   });
   const { url } = await startConverting(convert);
 
-  const res = await errorOf(await postConvert(url, 'song.png'));
+  const res = await postConvert(url, 'song.png');
 
-  assertError(res, 422);
-  assert.equal(res.body.error, 'no music was recognised');
+  assert.equal(res.status, 200);
+  assert.deepEqual(await ndjsonOf(res), [{ error: 'no music was recognised', status: 422 }]);
 });
 
-test('POST /api/convert answers 500 with the message when convert rejects with any other error', async () => {
+test('POST /api/convert ends the stream with a 500 error line when convert rejects with any other error', async () => {
   let failure: Error = new Error('Audiveris crashed');
   const { convert } = recordingConvert(async () => {
     throw failure;
   });
   const { url } = await startConverting(convert);
 
-  const plain = await errorOf(await postConvert(url, 'song.png'));
-  assertError(plain, 500);
-  assert.equal(plain.body.error, 'Audiveris crashed');
+  assert.deepEqual(await ndjsonOf(await postConvert(url, 'song.png')), [{ error: 'Audiveris crashed', status: 500 }]);
 
   failure = Object.assign(new Error('some other status'), { status: 404 });
-  const withStatus = await errorOf(await postConvert(url, 'song.png'));
-  assertError(withStatus, 500);
-  assert.equal(withStatus.body.error, 'some other status');
+  assert.deepEqual(await ndjsonOf(await postConvert(url, 'song.png')), [{ error: 'some other status', status: 500 }]);
+});
+
+test('POST /api/convert keeps the progress lines sent before a failure', async () => {
+  const { url } = await startConverting(async (_kind, _input, _signal, onProgress) => {
+    onProgress(0.3);
+    throw new Error('Audiveris crashed');
+  });
+
+  assert.deepEqual(await ndjsonOf(await postConvert(url, 'song.png')), [
+    { progress: 0.3 },
+    { error: 'Audiveris crashed', status: 500 },
+  ]);
 });
 
 // The upload file
@@ -216,7 +271,7 @@ test('POST /api/convert leaves no upload behind after success and after failure'
   assert.equal((await postConvert(url, 'a.mid')).status, 200);
   await untilUploadsEmpty(uploads);
   fail = true;
-  assert.equal((await postConvert(url, 'b.mid')).status, 500);
+  assert.deepEqual(await ndjsonOf(await postConvert(url, 'b.mid')), [{ error: 'boom', status: 500 }]);
   await untilUploadsEmpty(uploads);
 });
 

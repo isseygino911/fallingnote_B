@@ -1,12 +1,16 @@
 """Unit tests for the parts of make_score.py that do not need DuET to run."""
+import contextlib
+import io
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import mido
+import numpy as np
+from duet.config import CORE_SECONDS
 
-from make_score import drop_chord_beams, finish_score, timemap, write_midi
+from make_score import count_windows, drop_chord_beams, finish_score, report_windows, timemap, write_midi
 
 PEDAL = "<direction><direction-type><pedal type=\"start\"/></direction-type></direction>"
 WORDS = "<direction><direction-type><words>dolce</words></direction-type></direction>"
@@ -54,6 +58,39 @@ class TimemapTest(unittest.TestCase):
             with self.subTest(quarters=quarters, onsets=onsets), self.assertRaises(SystemExit) as failure:
                 timemap(quarters, onsets, is_grace)
             self.assertIn("time anchors", failure.exception.code)
+
+
+class CountWindowsTest(unittest.TestCase):
+    def test_counts_one_window_for_notes_within_the_first(self):
+        self.assertEqual(count_windows(np.array([0.0, CORE_SECONDS / 2])), 1)
+
+    def test_a_note_on_a_boundary_starts_the_next_window(self):
+        self.assertEqual(count_windows(np.array([0.0, CORE_SECONDS])), 2)
+
+    def test_skips_windows_no_note_starts_in(self):
+        self.assertEqual(count_windows(np.array([0.0, 0.5, CORE_SECONDS * 3.5, CORE_SECONDS * 6.25])), 3)
+
+
+class ReportWindowsTest(unittest.TestCase):
+    def report(self, lines: list[str], total: int) -> list[str]:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            report_windows(lines, lambda: total)
+        return printed.getvalue().splitlines()
+
+    def test_prints_the_share_of_windows_done_after_each(self):
+        lines = ['{"index": 0, "new_notes": 12}\n', '{"index": 2, "new_notes": 3}\n', '{"index": 3, "new_notes": 7}\n']
+        self.assertEqual(self.report(lines, 4), ["PROGRESS 0.25", "PROGRESS 0.5", "PROGRESS 0.75"])
+
+    def test_ignores_lines_that_are_not_windows(self):
+        lines = ["Fetching 4 files\n", '{"index": 0}\n', "Saved 12 note predictions to out\n"]
+        self.assertEqual(self.report(lines, 1), ["PROGRESS 1.0"])
+
+    def test_does_not_count_the_windows_before_duet_shows_one(self):
+        def total() -> int:
+            raise AssertionError("counted the windows of a file DuET did not read")
+
+        report_windows(["DuET is loading\n"], total)
 
 
 class WriteMidiTest(unittest.TestCase):

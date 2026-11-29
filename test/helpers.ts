@@ -4,9 +4,9 @@
 // - ONE app: `createApp({ dataDir, processSong, makeScore, convert, allowedOrigins, ... })` from `../src/app.ts`.
 //   There is no fake main API; the sheet routes read songs through `src/songs.ts` from `<dataDir>/songs/<id>/`,
 //   where `writeSong` below puts real `meta.json`, `notes.json` and `audio.m4a` files.
-// - The app's `makeScore(job, signal)` gets `job = { dir, notesPath, title, transpose }`. Tests write the shorter
-//   `makeScore(songId, dir, signal, transpose)` (the `MakeScore` type here) and `adaptMakeScore` converts it;
-//   the song id is the name of `job.dir`. `transpose` is the song's saved transpose (0 when it has none).
+// - The app's `makeScore(job, signal, onProgress)` gets `job = { dir, notesPath, title, transpose }`. Tests write the
+//   shorter `makeScore(songId, dir, signal, transpose, onProgress)` (the `MakeScore` type here) and `adaptMakeScore`
+//   converts it; the song id is the name of `job.dir`. `transpose` is the song's saved transpose (0 when it has none).
 //   `dir` is `<dataDir>/sheets/<songId>` and already exists when makeScore is called. makeScore writes
 //   `score.musicxml` and `timemap.json` into it; resolving means the score is ready, rejecting means
 //   `failed` with the Error's message as `error`. Its resolved value is ignored.
@@ -18,7 +18,8 @@
 // - A job is `processing` from the moment makeScore is called, `queued` before that.
 // - `GET /api/sheets/:id` is 200 `{ status: 'missing' }` for any valid id with no score, known song or not;
 //   `POST` for a valid id that is no song is 404; an id that is not a UUID is 400 on every sheet route.
-// - Every error response is JSON `{ error: <non-empty string> }`.
+// - Every error response is JSON `{ error: <non-empty string> }`, except the answer of a conversion that has
+//   started: that one is NDJSON (see convert.test.ts).
 // - `DELETE /api/sheets/:id` is 204 for any valid id, including one that has no score.
 // - A deleted score leaves no files in `<dataDir>/sheets/<songId>` (the directory itself may or may not
 //   remain), even if its cancelled job writes there afterwards.
@@ -42,7 +43,13 @@ type JobResult = Awaited<ReturnType<ProcessSong>>;
 type AppOptions = Parameters<typeof createApp>[0];
 
 /** The shape tests write; see `adaptMakeScore`. */
-export type MakeScore = (songId: string, dir: string, signal: AbortSignal, transpose: number) => Promise<void>;
+export type MakeScore = (
+  songId: string,
+  dir: string,
+  signal: AbortSignal,
+  transpose: number,
+  onProgress: (fraction: number) => void,
+) => Promise<void>;
 export type Convert = AppOptions['convert'];
 export type SheetStatus = 'missing' | 'queued' | 'processing' | 'ready' | 'failed';
 export interface Sheet {
@@ -50,6 +57,7 @@ export interface Sheet {
   title?: string;
   transpose?: number;
   error?: string;
+  progress?: number;
 }
 
 /** What a test can change about the one app it starts. */
@@ -126,9 +134,9 @@ export const instantMakeScore: MakeScore = (_songId, dir) => writeScore(dir);
 /** The default fake `convert`: no Java or Python runs, the same MusicXML comes back for any input. */
 export const instantConvert: Convert = async () => SCORE_XML;
 
-/** Turns a test's makeScore into the app's `makeScore(job, signal)`. */
+/** Turns a test's makeScore into the app's `makeScore(job, signal, onProgress)`. */
 function adaptMakeScore(makeScore: MakeScore): AppOptions['makeScore'] {
-  return (job, signal) => makeScore(basename(job.dir), job.dir, signal, job.transpose);
+  return (job, signal, onProgress) => makeScore(basename(job.dir), job.dir, signal, job.transpose, onProgress);
 }
 
 /** Puts a ready song on disk exactly where the app keeps songs, and returns its id. */

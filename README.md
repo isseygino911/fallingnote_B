@@ -86,7 +86,7 @@ An unknown id is a 404 on every `:id` route.
 |---|---|
 | `POST /api/songs` | JSON `{ "url": <YouTube video link> }` or a multipart upload in the field `file` (up to 500 MB). Queues the song and returns its meta, 201. 400 for anything else, 413 over the limit. Songs are processed one at a time. |
 | `GET /api/songs` | Every song's meta, newest first. |
-| `GET /api/songs/:id` | The meta: `id`, `title`, `source`, `status` (`queued`, `downloading`, `transcribing`, `ready` or `error`), `createdAt`, and once ready `duration` and `detectedKey`. A job cut off by a restart is `error` with error `interrupted`. |
+| `GET /api/songs/:id` | The meta: `id`, `title`, `source`, `status` (`queued`, `downloading`, `transcribing`, `ready` or `error`), `createdAt`, while it is being made `progress` (0–1 of the whole job), and once ready `duration` and `detectedKey`. A job cut off by a restart is `error` with error `interrupted`. |
 | `GET /api/songs/:id/notes` | The transcription. 409 unless ready. |
 | `GET /api/songs/:id/audio` | The recording as `audio.m4a`, with `Range` support. |
 | `PATCH /api/songs/:id` | JSON with any of `title` (non-empty), `keyOverride` (a key, or `null` to clear it) and `transpose` (integer from -6 to 6). Returns the meta. 400 otherwise. |
@@ -99,11 +99,11 @@ An id that is not in the song id format is a 400.
 | Route | Behaviour |
 |---|---|
 | `POST /api/sheets/:songId` | Starts making the score unless one is queued, processing or ready; a failed score is retried, and a ready score is remade when the song's saved transpose has changed. The score is written in that transposed key. Returns the status object: 202 when a job was started, 200 otherwise. 404 if there is no such song. |
-| `GET /api/sheets/:songId` | The status object `{ status, title?, transpose?, error? }`, where `status` is `missing`, `queued`, `processing`, `ready` or `failed`. An unknown id is `missing`, not a 404. A job cut off by a restart is `failed` with error `interrupted`. |
+| `GET /api/sheets/:songId` | The status object `{ status, title?, transpose?, progress?, error? }`, where `status` is `missing`, `queued`, `processing`, `ready` or `failed`, and `progress` (0–1) is there while processing. An unknown id is `missing`, not a 404. A job cut off by a restart is `failed` with error `interrupted`. |
 | `GET /api/sheets/:songId/score` | The MusicXML (`application/vnd.recordare.musicxml+xml`). 404 unless ready. |
 | `GET /api/sheets/:songId/timemap` | JSON `[[quarter, seconds], …]`, strictly increasing in both columns. 404 unless ready. |
 | `DELETE /api/sheets/:songId` | Cancels the song's score job if one is queued or running and removes the cached score. 204. |
-| `POST /api/convert?name=<file name>` | The raw file as the body (up to 50 MB); `name` picks the kind by extension: `.pdf`, `.png`, `.jpg`, `.jpeg` are read by Audiveris (about 10 s a page), `.mxl` is unzipped, `.mid`, `.midi` become a two-staff piano score with DuET. Returns the MusicXML. Nothing is stored. 400 for another extension or an empty body, 413 over the limit, 422 when no music was recognised. Runs on the same one-at-a-time queue as the scores; the client leaving cancels it. |
+| `POST /api/convert?name=<file name>` | The raw file as the body (up to 50 MB); `name` picks the kind by extension: `.pdf`, `.png`, `.jpg`, `.jpeg` are read by Audiveris (about 10 s a page), `.mxl` is unzipped, `.mid`, `.midi` become a two-staff piano score with DuET. Answers 200 with a stream of JSON lines (`application/x-ndjson`): `{"progress": 0–1}` as it works, then one last line, `{"musicXml": …}` or `{"error": …, "status": 422 or 500}`, where 422 means no music was recognised or the file could not be read. Nothing is stored. Before the stream starts, a plain JSON error: 400 for another extension or an empty body, 413 over the limit. Runs on the same one-at-a-time queue as the scores; the client leaving cancels it. |
 
 The sheet page plays `GET /api/songs/:id/audio`.
 

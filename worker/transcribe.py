@@ -18,13 +18,14 @@ PEDAL_DOWN = 64
 
 
 def run_transkun(wav: str, midi: str) -> None:
-    base = [sys.executable, "-W", "ignore", "-m", "transkun.transcribe", wav, midi]
+    """Transkun's `PROGRESS` lines go straight to our stdout; after a failure on mps they start again for the cpu."""
+    base = [sys.executable, "-W", "ignore", str(Path(__file__).with_name("transkun_progress.py")), wav, midi]
     if torch.backends.mps.is_available():
-        mps = subprocess.run([*base, "--device", "mps"], capture_output=True, text=True)
+        mps = subprocess.run([*base, "--device", "mps"], stderr=subprocess.PIPE, text=True)
         if mps.returncode == 0:
             return
         print(f"mps failed, falling back to cpu:\n{mps.stderr[-2000:]}", file=sys.stderr)
-    subprocess.run(base, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(base, check=True)
 
 
 def pedal_intervals(changes: list[tuple[float, int]], duration: float) -> list[dict[str, float]]:

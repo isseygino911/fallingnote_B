@@ -3,13 +3,27 @@ import path from 'node:path';
 import type { NotesFile } from '../shared/types.ts';
 import { MAX_SOURCE_BYTES } from './app.ts';
 import type { ProcessSong } from './app.ts';
-import { MINUTE, runProgram, runWorkerTool, runWorkerScript } from './worker.ts';
+import { MINUTE, progressLines, runProgram, runWorkerTool, runWorkerScript } from './worker.ts';
 
 const DOWNLOAD_TIMEOUT = 15 * MINUTE;
 const CONVERT_TIMEOUT = 15 * MINUTE;
 const TRANSCRIBE_TIMEOUT = 60 * MINUTE;
 
-async function downloadYoutube(url: string, dir: string, signal: AbortSignal): Promise<{ title: string; file: string }> {
+/** The shares of a song's job: the download ends at the first, ffmpeg at the second, and Transkun at the third. */
+const DOWNLOADED = 0.1;
+const CONVERTED = 0.15;
+const TRANSCRIBED = 0.99;
+
+/** What yt-dlp's lines start with, to tell them apart: they share its stdout with its progress. */
+const TITLE = 'TITLE ';
+const FILE = 'FILE ';
+
+async function downloadYoutube(
+  url: string,
+  dir: string,
+  signal: AbortSignal,
+  onProgress: (progress: number) => void,
+): Promise<{ title: string; file: string }> {
   const stdout = await runWorkerTool('yt-dlp', [
     '--no-playlist',
     '--playlist-items', '1',
@@ -18,14 +32,19 @@ async function downloadYoutube(url: string, dir: string, signal: AbortSignal): P
     // YouTube's signature challenges need a JS runtime; use the Node that runs this server
     '--js-runtimes', `node:${process.execPath}`,
     '-f', 'bestaudio',
-    '--print', 'after_move:title',
-    '--print', 'after_move:filepath',
+    '--print', `after_move:${TITLE}%(title)s`,
+    '--print', `after_move:${FILE}%(filepath)s`,
+    // --print silences the progress unless it is asked for; `_percent` is 0–100
+    '--progress', '--newline', '--progress-template', 'download:PROGRESS %(progress._percent*0.01)s',
     '-o', path.join(dir, 'source.%(ext)s'),
     url,
-  ], { signal, timeout: DOWNLOAD_TIMEOUT });
-  const [title, file] = stdout.trim().split('\n');
+  ], { signal, timeout: DOWNLOAD_TIMEOUT, onLine: progressLines(onProgress) });
+  const lines = stdout.split('\n');
+  const printed = (prefix: string) => lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
+  const title = printed(TITLE);
+  const file = printed(FILE);
   // a filtered-out video is skipped with exit code 0 and nothing printed
-  if (!file) throw new Error(`nothing was downloaded: the video is live or larger than ${MAX_SOURCE_BYTES / 1024 ** 2} MB`);
+  if (title === undefined || !file) throw new Error(`nothing was downloaded: the video is live or larger than ${MAX_SOURCE_BYTES / 1024 ** 2} MB`);
   return { title, file };
 }
 
@@ -36,8 +55,10 @@ export const processSong: ProcessSong = async (job, setStatus, signal) => {
   try {
     let title: string;
     if (job.source.kind === 'youtube') {
-      setStatus('downloading');
-      const download = await downloadYoutube(job.source.url, job.dir, signal);
+      setStatus('downloading', 0);
+      const download = await downloadYoutube(job.source.url, job.dir, signal, (progress) =>
+        setStatus('downloading', progress * DOWNLOADED),
+      );
       title = download.title;
       source = download.file;
     } else {
@@ -45,13 +66,18 @@ export const processSong: ProcessSong = async (job, setStatus, signal) => {
     }
     if (!source) throw new Error('upload job without a file');
 
-    setStatus('transcribing');
+    setStatus('transcribing', DOWNLOADED);
     await runProgram('ffmpeg', 'ffmpeg', [
       '-loglevel', 'error', '-y', '-i', source,
       '-vn', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', path.join(job.dir, 'audio.m4a'),
       '-vn', '-ac', '1', '-ar', '44100', wav,
     ], { signal, timeout: CONVERT_TIMEOUT });
-    await runWorkerScript('transcribe.py', [wav, notesOut], { signal, timeout: TRANSCRIBE_TIMEOUT });
+    setStatus('transcribing', CONVERTED);
+    await runWorkerScript('transcribe.py', [wav, notesOut], {
+      signal,
+      timeout: TRANSCRIBE_TIMEOUT,
+      onLine: progressLines((progress) => setStatus('transcribing', CONVERTED + progress * (TRANSCRIBED - CONVERTED))),
+    });
     const notes: NotesFile = JSON.parse(await fs.readFile(notesOut, 'utf8'));
     return { title, notes };
   } finally {

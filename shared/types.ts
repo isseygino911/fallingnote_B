@@ -45,6 +45,8 @@ export interface SongMeta {
   title: string;
   source: SongSource;
   status: SongStatus;
+  /** how far the whole job is, 0–1; set while the song is being made */
+  progress?: number;
   /** set when status is 'error' */
   error?: string;
   /** ISO timestamp */

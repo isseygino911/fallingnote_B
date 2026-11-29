@@ -4,15 +4,17 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { detectKey } from '../shared/key.ts';
-import type { Key, NotesFile, SongMeta, SongSource } from '../shared/types.ts';
+import type { Key, NotesFile, SongMeta, SongSource, SongStatus } from '../shared/types.ts';
 import { createGuard } from './guard.ts';
 import { createSheets } from './sheets.ts';
 import type { Convert, MakeScore } from './sheets.ts';
 import { NOTES_FILE, createSongStore } from './songs.ts';
+import { eachPercent } from './worker.ts';
 
 export type ProcessSong = (
   job: { id: string; dir: string; source: SongSource; uploadPath?: string },
-  setStatus: (s: 'downloading' | 'transcribing') => void,
+  /** `progress` is how far the whole job is, 0–1 */
+  setStatus: (status: 'downloading' | 'transcribing', progress?: number) => void,
   /** aborted when the song is deleted while its job is in flight */
   signal: AbortSignal,
 ) => Promise<{ title?: string; notes: NotesFile }>;
@@ -63,6 +65,7 @@ export function createApp(opts: {
     const failed = songs.update(id, (m) => {
       m.status = 'error';
       m.error = error;
+      delete m.progress;
     });
     if (!failed) return;
     for (const name of fs.readdirSync(songs.dir(id))) {
@@ -80,15 +83,14 @@ export function createApp(opts: {
   async function runJob(job: Parameters<ProcessSong>[0], signal: AbortSignal): Promise<void> {
     try {
       if (!songs.read(job.id)) return;
-      const result = await opts.processSong(
-        job,
-        (status) => {
-          songs.update(job.id, (m) => {
-            m.status = status;
-          });
-        },
-        signal,
-      );
+      // meta.json is rewritten once per status and percent
+      const write = eachPercent((progress: number | undefined, status: SongStatus) => {
+        songs.update(job.id, (m) => {
+          m.status = status;
+          m.progress = progress;
+        });
+      });
+      const result = await opts.processSong(job, (status, progress) => write(progress, status), signal);
       if (!songs.read(job.id)) return;
       fs.writeFileSync(path.join(job.dir, NOTES_FILE), JSON.stringify(result.notes));
       songs.update(job.id, (m) => {
@@ -97,6 +99,7 @@ export function createApp(opts: {
         m.duration = result.notes.duration;
         m.detectedKey = detectKey(result.notes.notes);
         m.status = 'ready';
+        delete m.progress;
       });
     } catch (err) {
       failSong(job.id, err instanceof Error ? err.message : String(err));

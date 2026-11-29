@@ -18,10 +18,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 from bisect import bisect_left
 from collections import defaultdict
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import mido
 import numpy as np
+from duet.config import CORE_SECONDS
 from duet.midi import read_performance_midi
 
 BAD_INPUT_EXIT = 2  # the user's file is unreadable, as opposed to a failure of ours (1)
@@ -65,11 +67,37 @@ def write_midi(notes_file: dict, midi: Path, transpose: int = 0) -> None:
     file.save(midi)
 
 
+def count_windows(onsets: np.ndarray) -> int:
+    """How many windows DuET works through: it cuts the performance every CORE_SECONDS and skips a window no note starts in."""
+    starts = np.arange(0.0, float(onsets.max()) + CORE_SECONDS, CORE_SECONDS)
+    return sum(bool(((onsets >= start) & (onsets < start + CORE_SECONDS)).any()) for start in starts)
+
+
+def report_windows(lines: Iterable[str], total: Callable[[], int]) -> None:
+    """Prints `PROGRESS <0..1>` for each window in DuET's output, where a finished window is one line of JSON.
+
+    `total` counts the windows; it is asked only once DuET has a window to show, so only for a MIDI file DuET can read.
+    """
+    done = windows = 0
+    for line in lines:
+        if line.startswith("{"):
+            windows = windows or total()
+            done += 1
+            print(f"PROGRESS {done / windows}", flush=True)
+
+
 def run_duet(midi: Path, out: Path) -> None:
     """`out` must not exist yet. The CPU beats the Apple GPU here: faster and less memory."""
     duet = [sys.executable, "-m", "duet", str(midi), "-o", str(out), "--device", "cpu"]
+    with subprocess.Popen(duet, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            report_windows(process.stdout, lambda: count_windows(read_performance_midi(midi)["ref_onset"]))
+        except BaseException:
+            # as subprocess.run does: DuET must not outlive a cancelled job
+            process.kill()
+            raise
     # DuET has already printed its own error
-    if subprocess.run(duet, stdout=subprocess.DEVNULL).returncode != 0:
+    if process.returncode != 0:
         sys.exit(1)
 
 

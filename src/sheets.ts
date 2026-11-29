@@ -4,6 +4,10 @@ import path from 'node:path';
 import express from 'express';
 import { NOTES_FILE, isSongId } from './songs.ts';
 import type { SongStore } from './songs.ts';
+import { eachPercent } from './worker.ts';
+
+/** Called with how far a job is, 0–1. */
+type OnProgress = (progress: number) => void;
 
 /** Writes `score.musicxml` and `timemap.json` into `dir`; rejecting marks the sheet as failed. */
 export type MakeScore = (
@@ -17,14 +21,17 @@ export type MakeScore = (
   },
   /** aborted when the sheet is deleted while its job is in flight */
   signal: AbortSignal,
+  onProgress: OnProgress,
 ) => Promise<void>;
 
 /** Resolves to MusicXML text. */
-export type Convert = (kind: ConvertKind, input: string, signal: AbortSignal) => Promise<string>;
+export type Convert = (kind: ConvertKind, input: string, signal: AbortSignal, onProgress: OnProgress) => Promise<string>;
 export type ConvertKind = 'midi' | 'scan' | 'mxl';
 
 interface Sheet {
   status: 'queued' | 'processing' | 'ready' | 'failed';
+  /** how far the job is, 0–1; set while status is 'processing' */
+  progress?: number;
   /** the song's title */
   title: string;
   /** the player's transpose the score is written in, in semitones; absent means 0 */
@@ -37,6 +44,7 @@ interface Sheet {
 type Song = Pick<Sheet, 'title' | 'transpose'>;
 
 const MUSICXML_TYPE = 'application/vnd.recordare.musicxml+xml';
+const NDJSON_TYPE = 'application/x-ndjson';
 const UPLOAD_LIMIT = '50mb';
 const CONVERT_KINDS: Record<string, ConvertKind> = {
   '.mid': 'midi',
@@ -119,6 +127,10 @@ export function createSheets(opts: {
           transpose: song.transpose ?? 0,
         },
         signal,
+        // meta.json is rewritten once per percent, and never for a deleted sheet
+        eachPercent((progress) => {
+          if (!signal.aborted) writeMeta(id, { ...song, status: 'processing', progress });
+        }),
       );
       if (!signal.aborted) writeMeta(id, { ...song, status: 'ready' });
     } catch (err) {
@@ -194,18 +206,26 @@ export function createSheets(opts: {
     }
     const gone = new AbortController();
     res.on('close', () => gone.abort());
+    // the answer is a stream of JSON lines: the progress, then the score or the error
+    res.type(NDJSON_TYPE);
+    const send = (line: object) => res.write(`${JSON.stringify(line)}\n`);
     const upload = path.join(uploadsDir, randomUUID() + path.extname(String(req.query.name)).toLowerCase());
     try {
       await fs.promises.writeFile(upload, req.body);
+      const onProgress = eachPercent((progress) => send({ progress }));
       // a job whose client has left while it waited in the queue is skipped
-      const job = queue.then(() => (gone.signal.aborted ? undefined : opts.convert(res.locals.kind, upload, gone.signal)));
+      const job = queue.then(() =>
+        gone.signal.aborted ? undefined : opts.convert(res.locals.kind, upload, gone.signal, onProgress),
+      );
       queue = job.then(() => undefined, () => undefined);
       const musicXml = await job;
-      if (musicXml !== undefined) res.type(MUSICXML_TYPE).send(musicXml);
+      if (musicXml !== undefined) send({ musicXml });
     } catch (err) {
       const { message, status } = err as Error & { status?: number };
-      res.status(status === 422 ? 422 : 500).json({ error: message });
+      // the 200 is already sent, so the status travels in the line
+      send({ error: message, status: status === 422 ? 422 : 500 });
     } finally {
+      res.end();
       fs.rmSync(upload, { force: true });
     }
   });
