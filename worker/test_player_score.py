@@ -441,6 +441,59 @@ class WrittenValueTest(PlayerScoreCase):
         self.assertEqual(list(ends), [8, 24])
 
 
+class EngravedTest(unittest.TestCase):
+    """Where the notes of a staff stop as a printed part writes them, in tatums, in 4/4 bars from tatum 0."""
+
+    BEAT = make_score.TATUMS
+    BAR = 4 * BEAT
+
+    def engraved(self, starts: list, stops: list, let_go: list | None = None, triplets: bool = False) -> list:
+        """The stops of the notes; each is let go where it stops unless `let_go` says otherwise."""
+        ends = np.array(stops, dtype=object)
+        let_go = np.array(stops if let_go is None else let_go)
+        return list(make_score.engraved(np.array(starts, dtype=object), ends, let_go, 0, self.BAR, triplets))
+
+    def test_stops_notes_struck_together_at_the_next_onset_when_they_end_at_different_points_before_it(self):
+        self.assertEqual(self.engraved([0, 0, 0, 30], [10, 14, 20, 40]), [30, 30, 30, 40])
+
+    def test_keeps_the_stop_of_a_note_held_a_beat_or_more_past_the_next_onset_and_stops_the_others_at_it(self):
+        # the second note reaches 80, past a beat after the next onset at 48
+        self.assertEqual(self.engraved([0, 0, 48], [40, 80, 60]), [48, 80, 60])
+
+    def test_leaves_a_rest_for_a_gap_of_a_beat_or_more_after_a_chord(self):
+        self.assertEqual(self.engraved([0, 48], [10, 58]), [10, 58])
+
+    def test_fills_a_gap_of_less_than_a_beat_after_a_chord(self):
+        self.assertEqual(self.engraved([0, 36], [20, 50]), [36, 50])
+
+    def test_cuts_a_note_struck_more_than_a_beat_before_a_bar_line_at_it_even_when_let_go_after_it(self):
+        self.assertEqual(self.engraved([2 * self.BEAT, 5 * self.BEAT], [5 * self.BEAT, 130], [5 * self.BEAT, 130]), [self.BAR, 130])
+
+    def test_keeps_the_stop_past_the_bar_line_of_a_note_struck_within_the_beat_before_it(self):
+        # an anticipation
+        self.assertEqual(self.engraved([self.BAR - 16, self.BAR + 14], [self.BAR + 14, self.BAR + 24]), [self.BAR + 14, self.BAR + 24])
+
+    def test_stops_a_note_of_the_last_beat_at_the_bar_line_when_let_go_just_after_it(self):
+        # it would only reach the next onset past the bar line, but was let go within TIE_SLACK beats of it
+        start = self.BAR - 16
+        let_go = self.BAR + make_score.TIE_SLACK * self.BEAT - 2
+        self.assertEqual(self.engraved([start, self.BAR + 14], [self.BAR - 6, self.BAR + 24], [let_go, self.BAR + 24]), [self.BAR, self.BAR + 24])
+
+    def test_does_not_lengthen_a_note_on_a_third_of_a_beat_to_an_end_that_fits_rejects(self):
+        start, onset = self.BEAT // 3, 30
+        self.assertFalse(make_score.fits(start, onset, True))
+        self.assertEqual(self.engraved([start, onset], [16, 40], triplets=True), [16, 40])
+
+    def test_leaves_a_note_that_starts_on_a_fraction_as_it_was(self):
+        self.assertEqual(self.engraved([0, Fraction(13, 2), 24], [10, Fraction(27, 2), 40]), [10, Fraction(27, 2), 40])
+
+    def test_leaves_a_note_that_stops_on_a_fraction_as_it_was(self):
+        self.assertEqual(self.engraved([0, 24], [Fraction(21, 2), 40]), [Fraction(21, 2), 40])
+
+    def test_leaves_the_last_onset_of_the_staff_as_it_was(self):
+        self.assertEqual(self.engraved([0, 24, 24], [20, 30, 50]), [24, 30, 50])
+
+
 class WrittenFileTest(unittest.TestCase):
     """What Verovio reads: a voice that does not fill its bar, or a tuplet it does not know, moves every note after it."""
 

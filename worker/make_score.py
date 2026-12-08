@@ -109,6 +109,9 @@ RUN_SLOWEST = 0.18  # seconds from a note of such a run to the next: slower even
 RUN_EVEN = 0.16  # of a part: how far off a line of even parts the notes of a run are struck, at the most
 RUN_OVER_GRID = 0.7  # and of how far off the line of their places on the grids
 RUN_ENDS = 0.4  # of a part: how far the line of even parts is from the line of time where the run starts and ends
+HELD_OVER = 1  # beats a note is held past the next one on its staff for it to be a line of its own, not part of its chord
+SILENCE = 1  # beats from a chord's end to the next note for the gap to be written as a rest
+TIE_SLACK = 0.25  # beats a note let go after a bar line can still be written as stopping on it
 
 
 class BadInput(Exception):
@@ -750,12 +753,66 @@ def filled(positions: np.ndarray, written: np.ndarray, eighth: int, triplets: bo
     return np.where((written < following) & plain, target, written).astype(int)
 
 
+def fits(start: int, end: int, triplets: bool) -> bool:
+    """Whether a note from `start` to `end` tatums can be written without leaving a value no triplet has."""
+    if not triplets or start % 3 == 0 and end % 3 == 0:
+        return True
+    return start % 4 == 0 and end % 4 == 0 and end <= (start // TATUMS + 1) * TATUMS
+
+
+def engraved(
+    starts: np.ndarray, stops: np.ndarray, let_go: np.ndarray, origin: int, bar: int, triplets: bool
+) -> np.ndarray:
+    """Where the notes of a staff stop as a printed part writes them, in tatums; `stops` are where they stop now.
+
+    Notes struck together stop together, at the next note of the staff, unless one is held a beat or more past it: that
+    one stays a line of its own. A rest is left only for a silence of a beat or more. A note is tied over a bar line
+    only when it is struck in the beat before it and let go after it, as a printed part ties an anticipation and leaves
+    a note held longer to the pedal. `let_go` is where each note was let go; bars are `bar` tatums from `origin`. The
+    notes of a run, off the tatums, are left.
+    """
+    def bar_line(start: int) -> int:
+        """The first bar line after `start`."""
+        return origin + ((start - origin) // bar + 1) * bar
+
+    whole = [all(isinstance(value, (int, np.integer)) for value in pair) for pair in zip(starts, stops)]
+    stops = stops.copy()
+    struck = defaultdict(list)
+    for index, start in enumerate(starts):
+        struck[start].append(index)
+    onsets = sorted(struck)
+    for start, following in zip(onsets, onsets[1:]):
+        notes = np.array(struck[start])
+        if not isinstance(following, (int, np.integer)) or not all(whole[note] for note in notes):
+            continue
+        chord = notes[stops[notes] < following + HELD_OVER * TATUMS]
+        if not len(chord):
+            continue
+        ends = int(max(stops[chord]))
+        end = ends if following - ends >= SILENCE * TATUMS else following
+        if end > bar_line(start) and max(let_go[chord]) < bar_line(start) + TIE_SLACK * TATUMS:
+            end = bar_line(start)
+        if not fits(start, end, triplets):
+            end = ends if fits(start, ends, triplets) else None
+        if end is not None:
+            stops[chord] = end
+    for note, start in enumerate(starts):
+        if whole[note] and stops[note] > bar_line(start) and bar_line(start) - start > TATUMS:
+            stops[note] = bar_line(start)
+    return stops
+
+
 def two_lines(starts: np.ndarray, stops: np.ndarray) -> np.ndarray:
     """Where the notes of a staff stop for no more than two of its chords to sound at a time.
 
     One line is of the notes held over later ones, and the other of the notes that move. A note struck while one is
     held stops at the next one at the latest, and the notes struck together stop at two places at the most.
     """
+    def bar_line(start: int) -> int:
+        """The first bar line after `start`."""
+        return origin + ((start - origin) // bar + 1) * bar
+
+    whole = [all(isinstance(value, (int, np.integer)) for value in pair) for pair in zip(starts, stops)]
     stops = stops.copy()
     struck = defaultdict(list)
     for note, start in enumerate(starts):
@@ -962,6 +1019,7 @@ def player_score(notes_file: dict, transpose: int = 0) -> tuple[stream.Score, li
             into = staff_notes & (starts < start) & (stops > start) & (stops < end)
             stops[into] = start
     for staff_notes in staves:
+        stops[staff_notes] = engraved(starts[staff_notes], stops[staff_notes], let_go[staff_notes], origin, size * TATUMS, not dotted)
         stops[staff_notes] = two_lines(starts[staff_notes], stops[staff_notes])
 
     def quarters(tatums: int | Fraction) -> Fraction:
