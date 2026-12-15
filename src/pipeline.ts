@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Key, NotesFile } from '../shared/types.ts';
 import { MAX_SOURCE_BYTES } from './app.ts';
 import type { ProcessSong } from './app.ts';
-import { MINUTE, progressLines, runProgram, runWorkerTool, runWorkerScript } from './worker.ts';
+import { MINUTE, progressLines, runProgram, runWorkerScript, runYtDlp } from './worker.ts';
 
 const DOWNLOAD_TIMEOUT = 15 * MINUTE;
 const CONVERT_TIMEOUT = 15 * MINUTE;
@@ -25,7 +25,7 @@ async function downloadYoutube(
   signal: AbortSignal,
   onProgress: (progress: number) => void,
 ): Promise<{ title: string; file: string }> {
-  const stdout = await runWorkerTool('yt-dlp', [
+  const run = (upgrade: boolean) => runYtDlp([
     '--no-playlist',
     '--playlist-items', '1',
     '--match-filters', '!is_live',
@@ -39,7 +39,12 @@ async function downloadYoutube(
     '--progress', '--newline', '--progress-template', 'download:PROGRESS %(progress._percent*0.01)s',
     '-o', path.join(dir, 'source.%(ext)s'),
     url,
-  ], { signal, timeout: DOWNLOAD_TIMEOUT, onLine: progressLines(onProgress) });
+  ], { signal, timeout: DOWNLOAD_TIMEOUT, onLine: progressLines(onProgress) }, upgrade);
+  // a change at YouTube breaks an older yt-dlp, so a failed download gets one more try on the newest release
+  const stdout = await run(false).catch((err) => {
+    if (signal.aborted) throw err;
+    return run(true);
+  });
   const lines = stdout.split('\n');
   const printed = (prefix: string) => lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
   const title = printed(TITLE);

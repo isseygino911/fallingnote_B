@@ -93,9 +93,12 @@ function runInProject(name: string, args: string[], options: WorkerOptions): Pro
   });
 }
 
-/** Runs a tool installed in the Python worker project. */
-export const runWorkerTool = (tool: string, args: string[], options: WorkerOptions) =>
-  runInProject(tool, [tool, ...args], options);
+/**
+ * Runs the worker project's yt-dlp, with `upgrade` after moving it to its newest release.
+ * As a module, not as the `yt-dlp` script: when that script cannot start, `uv` runs another yt-dlp found on the PATH.
+ */
+export const runYtDlp = (args: string[], options: WorkerOptions, upgrade = false) =>
+  runInProject('yt-dlp', [...(upgrade ? ['--upgrade-package', 'yt-dlp'] : []), 'python', '-m', 'yt_dlp', ...args], options);
 
 /** Runs one of the Python scripts in `worker/`. */
 export const runWorkerScript = (script: string, args: string[], options: WorkerOptions) =>
